@@ -1,0 +1,6 @@
+{
+  "name": "永續塔羅神諭 · Gaia Arcana",
+  "description": "結合聯合國永續發展目標（SDGs）與塔羅占卜的互動卡牌遊戲，涵蓋潔淨能源、氣候行動、海洋與陸域生態挑戰，並支援手機收藏與每週議題新聞推播。",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
