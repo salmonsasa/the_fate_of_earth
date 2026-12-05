@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { Suspense, lazy, useCallback, useEffect, useMemo, useState } from 'react';
 import { Award, Bell, ExternalLink, Sparkles, X } from 'lucide-react';
 import {
   ACHIEVEMENTS,
@@ -10,15 +10,33 @@ import {
   TarotCard,
   WeeklyNewsItem,
 } from './data/tarotData';
-import { DrawChallengeStage } from './components/DrawChallengeStage';
-import { EndingStage } from './components/EndingStage';
-import { MobileHubModal } from './components/MobileHubModal';
-import { ProphecyArena3D } from './components/ProphecyArena3D';
-import { ProphecyReadingStage } from './components/ProphecyReadingStage';
 import { TitleScreen } from './components/TitleScreen';
 import { getWeeklyRecommendedNews, useMobileStorage } from './hooks/useMobileStorage';
 import { useOnlineStatus } from './hooks/usePWAInstall';
 import { BgmTrack, soundEngine } from './utils/sound';
+
+const DrawChallengeStage = lazy(() =>
+  import('./components/DrawChallengeStage').then((m) => ({ default: m.DrawChallengeStage }))
+);
+const ProphecyReadingStage = lazy(() =>
+  import('./components/ProphecyReadingStage').then((m) => ({ default: m.ProphecyReadingStage }))
+);
+const ProphecyArena3D = lazy(() =>
+  import('./components/ProphecyArena3D').then((m) => ({ default: m.ProphecyArena3D }))
+);
+const EndingStage = lazy(() =>
+  import('./components/EndingStage').then((m) => ({ default: m.EndingStage }))
+);
+const MobileHubModal = lazy(() =>
+  import('./components/MobileHubModal').then((m) => ({ default: m.MobileHubModal }))
+);
+
+const StageLoadingFallback = () => (
+  <div className="flex min-h-screen w-full flex-col items-center justify-center bg-[#0b1614] text-[#f3eee3]">
+    <div className="h-10 w-10 animate-spin rounded-full border-2 border-[#d4a853]/30 border-t-[#d4a853]" />
+    <p className="mt-4 text-xs tracking-[0.2em] text-[#cbb992]">正在開啟永續神諭殿堂…</p>
+  </div>
+);
 
 type GameFlowState =
   | 'TITLE_MENU'
@@ -43,7 +61,7 @@ export default function App() {
   const [widgetBannerDismissed, setWidgetBannerDismissed] = useState(false);
 
   // Detect if launched via QR Code Mobile Widget URL (?widget=1)
-  const widgetQuery = (() => {
+  const widgetQuery = useMemo(() => {
     if (typeof window === 'undefined') return null;
     const sp = new URLSearchParams(window.location.search);
     if (sp.get('widget') !== '1') return null;
@@ -55,7 +73,7 @@ export default function App() {
       hp: sp.get('hp') || '100',
       achCount: sp.get('ach') ? sp.get('ach')!.split(',').filter(Boolean).length : 0,
     };
-  })();
+  }, []);
 
   const isOnline = useOnlineStatus();
   const {
@@ -137,7 +155,7 @@ export default function App() {
         toggleMute();
         return;
       }
-      if (flowState === 'TITLE_MENU' && !hubOpen && (e.key === 'Enter' || e.key === ' ')) {
+      if (flowState === 'TITLE_MENU' && !hubOpen && !e.repeat && (e.key === 'Enter' || e.key === ' ')) {
         e.preventDefault();
         soundEngine.unlockAudio();
         setCustomProphecyModule(null);
@@ -178,12 +196,16 @@ export default function App() {
     setFlowState('PROPHECY_READING');
   };
 
-  const handleBattleVictory = (remainingHp: number) => {
+  const handleBattleVictory = useCallback((remainingHp: number) => {
     const guardian = GUARDIAN_TITLES[activeCard.sdg];
     const bossAch = `boss-slayer-${activeCard.sdg}`;
     const newAchs = [...sessionAchievements, bossAch];
     if (remainingHp === 100) {
       newAchs.push('no-damage-hero');
+    }
+    const nextCompleted = new Set([...storage.completedSdgs, activeCard.sdg]);
+    if (nextCompleted.size === 4 && !storage.unlockedAchievementIds.includes('all-themes-guardian')) {
+      newAchs.push('all-themes-guardian');
     }
     const uniqueAchs = Array.from(new Set(newAchs));
     setFinalHp(remainingHp);
@@ -202,9 +224,9 @@ export default function App() {
     });
     soundEngine.playAchievementUnlock();
     setFlowState('ENDING_VICTORY');
-  };
+  }, [activeCard.id, activeCard.sdg, earnedShards, recordJourneyResult, sessionAchievements, storage.completedSdgs, storage.unlockedAchievementIds]);
 
-  const handleBattleDefeat = (solvedCount: number) => {
+  const handleBattleDefeat = useCallback((solvedCount: number) => {
     setFinalHp(0);
     setSolvedStelesCount(solvedCount);
     recordJourneyResult({
@@ -217,12 +239,16 @@ export default function App() {
       newlyUnlockedAchievements: sessionAchievements,
     });
     setFlowState('ENDING_DEFEAT');
-  };
+  }, [activeCard.id, activeCard.sdg, earnedShards, recordJourneyResult, sessionAchievements]);
 
-  const weeklyHeadlines = getWeeklyRecommendedNews(
-    storage.weeklyNewsItems,
-    storage.subscribedSdgs,
-    storage.newsSeedOffset
+  const weeklyHeadlines = useMemo(
+    () =>
+      getWeeklyRecommendedNews(
+        storage.weeklyNewsItems,
+        storage.subscribedSdgs,
+        storage.newsSeedOffset
+      ),
+    [storage.weeklyNewsItems, storage.subscribedSdgs, storage.newsSeedOffset]
   );
 
   return (
@@ -291,83 +317,87 @@ export default function App() {
         />
       )}
 
-      {flowState === 'DRAW_CHALLENGE' && (
-        <DrawChallengeStage
-          isMuted={isMuted}
-          onToggleMute={toggleMute}
-          onBackToTitle={() => setFlowState('TITLE_MENU')}
-          onCardDrawn={(card) => unlockCard(card.id)}
-          onUnlockProphecy={handleUnlockProphecy}
-        />
-      )}
+      <Suspense fallback={<StageLoadingFallback />}>
+        {flowState === 'DRAW_CHALLENGE' && (
+          <DrawChallengeStage
+            isMuted={isMuted}
+            onToggleMute={toggleMute}
+            onBackToTitle={() => setFlowState('TITLE_MENU')}
+            onCardDrawn={(card) => unlockCard(card.id)}
+            onUnlockProphecy={handleUnlockProphecy}
+          />
+        )}
 
-      {flowState === 'PROPHECY_READING' && (
-        <ProphecyReadingStage
-          sdg={activeCard.sdg}
-          shards={earnedShards}
-          customProphecyModule={customProphecyModule}
-          isMuted={isMuted}
-          onToggleMute={toggleMute}
-          onEnter3DArena={() => setFlowState('PROPHECY_3D')}
-        />
-      )}
+        {flowState === 'PROPHECY_READING' && (
+          <ProphecyReadingStage
+            sdg={activeCard.sdg}
+            shards={earnedShards}
+            customProphecyModule={customProphecyModule}
+            isMuted={isMuted}
+            onToggleMute={toggleMute}
+            onEnter3DArena={() => setFlowState('PROPHECY_3D')}
+          />
+        )}
 
-      {flowState === 'PROPHECY_3D' && (
-        <ProphecyArena3D
-          sdg={activeCard.sdg}
-          customProphecyModule={customProphecyModule}
-          isMuted={isMuted}
-          onToggleMute={toggleMute}
-          onBattleVictory={handleBattleVictory}
-          onBattleDefeat={handleBattleDefeat}
-        />
-      )}
+        {flowState === 'PROPHECY_3D' && (
+          <ProphecyArena3D
+            sdg={activeCard.sdg}
+            customProphecyModule={customProphecyModule}
+            isMuted={isMuted}
+            onToggleMute={toggleMute}
+            onBattleVictory={handleBattleVictory}
+            onBattleDefeat={handleBattleDefeat}
+          />
+        )}
 
-      {(flowState === 'ENDING_VICTORY' || flowState === 'ENDING_DEFEAT') && (
-        <EndingStage
-          victory={flowState === 'ENDING_VICTORY'}
-          card={activeCard}
-          sdg={activeCard.sdg}
-          customProphecyModule={customProphecyModule}
-          shards={earnedShards}
-          remainingHp={finalHp}
-          solvedStelesCount={solvedStelesCount}
-          newlyUnlockedAchievementIds={sessionAchievements}
-          weeklyPushEnabled={storage.weeklyPushEnabled}
-          onEnableWeeklyPush={enableWeeklyPush}
-          onOpenAchievementsAndNews={openHub}
-          onRetryProphecy={() => setFlowState('PROPHECY_READING')}
-          onBackToTitle={() => {
-            setCustomProphecyModule(null);
-            setFlowState('TITLE_MENU');
-          }}
-        />
-      )}
+        {(flowState === 'ENDING_VICTORY' || flowState === 'ENDING_DEFEAT') && (
+          <EndingStage
+            victory={flowState === 'ENDING_VICTORY'}
+            card={activeCard}
+            sdg={activeCard.sdg}
+            customProphecyModule={customProphecyModule}
+            shards={earnedShards}
+            remainingHp={finalHp}
+            solvedStelesCount={solvedStelesCount}
+            newlyUnlockedAchievementIds={sessionAchievements}
+            weeklyPushEnabled={storage.weeklyPushEnabled}
+            onEnableWeeklyPush={enableWeeklyPush}
+            onOpenAchievementsAndNews={openHub}
+            onRetryProphecy={() => setFlowState('PROPHECY_READING')}
+            onBackToTitle={() => {
+              setCustomProphecyModule(null);
+              setFlowState('TITLE_MENU');
+            }}
+          />
+        )}
 
-      {/* Achievements, Weekly News (RAG) & Mobile Widget Hub */}
-      <MobileHubModal
-        isOpen={hubOpen}
-        initialTab={hubTab}
-        onClose={() => setHubOpen(false)}
-        storage={storage}
-        notificationPermission={notificationPermission}
-        isRefreshingNews={isRefreshingNews}
-        newsError={newsError}
-        generatingNewsId={generatingNewsId}
-        prophecyGenError={prophecyGenError}
-        onClearNewsError={clearNewsError}
-        onClearProphecyGenError={clearProphecyGenError}
-        onToggleSdgSubscription={toggleSdgSubscription}
-        onSetWeeklyPushDay={setWeeklyPushDay}
-        onSetWeeklyPushTime={setWeeklyPushTime}
-        onEnableWeeklyPush={() => enableWeeklyPush()}
-        onDisableWeeklyPush={disableWeeklyPush}
-        onDispatchNewsNotification={dispatchNewsNotification}
-        onRefreshWeeklyNews={refreshWeeklyNewsFromRag}
-        onGenerateProphecyFromNews={handleLaunchAiNewsProphecy}
-        onToggleSavedNews={toggleSavedNews}
-        onMarkNewsRead={markNewsRead}
-      />
+        {/* Achievements, Weekly News (RAG) & Mobile Widget Hub */}
+        {hubOpen && (
+          <MobileHubModal
+            isOpen={hubOpen}
+            initialTab={hubTab}
+            onClose={() => setHubOpen(false)}
+            storage={storage}
+            notificationPermission={notificationPermission}
+            isRefreshingNews={isRefreshingNews}
+            newsError={newsError}
+            generatingNewsId={generatingNewsId}
+            prophecyGenError={prophecyGenError}
+            onClearNewsError={clearNewsError}
+            onClearProphecyGenError={clearProphecyGenError}
+            onToggleSdgSubscription={toggleSdgSubscription}
+            onSetWeeklyPushDay={setWeeklyPushDay}
+            onSetWeeklyPushTime={setWeeklyPushTime}
+            onEnableWeeklyPush={() => enableWeeklyPush()}
+            onDisableWeeklyPush={disableWeeklyPush}
+            onDispatchNewsNotification={dispatchNewsNotification}
+            onRefreshWeeklyNews={refreshWeeklyNewsFromRag}
+            onGenerateProphecyFromNews={handleLaunchAiNewsProphecy}
+            onToggleSavedNews={toggleSavedNews}
+            onMarkNewsRead={markNewsRead}
+          />
+        )}
+      </Suspense>
 
       {/* In-App Weekly News Push Toast with Direct Clickable Link */}
       {inAppPushToast && (

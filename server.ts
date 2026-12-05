@@ -39,6 +39,60 @@ const CANONICAL_BOSS_NAMES: Record<SdgCode, string> = {
   SDG15: '林野與大地女神',
 };
 
+interface CacheEntry<T> {
+  value: T;
+  expiresAt: number;
+}
+
+const WEEKLY_CANDIDATES_TTL_MS = 10 * 60 * 1000;
+const EMBEDDING_TTL_MS = 60 * 60 * 1000;
+const WEEKLY_RESPONSE_TTL_MS = 10 * 60 * 1000;
+const ARTICLE_CHUNKS_TTL_MS = 30 * 60 * 1000;
+const PROPHECY_TTL_MS = 30 * 60 * 1000;
+
+let weeklyCandidatesCache: CacheEntry<RawEInfoPost[]> | null = null;
+const embeddingCache = new Map<string, CacheEntry<number[]>>();
+const weeklyResponseCache = new Map<string, CacheEntry<Record<string, unknown>>>();
+const articleChunksCache = new Map<string, CacheEntry<Awaited<ReturnType<typeof fetchEInfoArticleChunksUncached>>>>();
+const prophecyCache = new Map<string, CacheEntry<Record<string, unknown>>>();
+
+function getCached<T>(map: Map<string, CacheEntry<T>>, key: string): T | null {
+  const entry = map.get(key);
+  if (!entry) return null;
+  if (Date.now() > entry.expiresAt) {
+    map.delete(key);
+    return null;
+  }
+  return entry.value;
+}
+
+function setCached<T>(map: Map<string, CacheEntry<T>>, key: string, value: T, ttlMs: number, maxEntries = 200) {
+  if (map.size >= maxEntries) {
+    const oldestKey = map.keys().next().value;
+    if (oldestKey !== undefined) map.delete(oldestKey);
+  }
+  map.set(key, { value, expiresAt: Date.now() + ttlMs });
+}
+
+function decodeHtmlEntities(text: string): string {
+  return text
+    .replace(/&amp;/g, '&')
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&quot;/g, '"')
+    .replace(/&#39;|&apos;/g, "'")
+    .replace(/&nbsp;/g, ' ');
+}
+
+function parseGeminiJson<T>(rawText: string | undefined, fallback: string): T {
+  const cleaned = (rawText ?? fallback)
+    .trim()
+    .replace(/^```(?:json)?\s*/i, '')
+    .replace(/\s*```$/, '')
+    .trim();
+  return JSON.parse(cleaned || fallback) as T;
+}
+
 function getGeminiClient(): GoogleGenAI {
   const apiKey = process.env.GEMINI_API_KEY?.trim();
   if (!apiKey) {
@@ -133,6 +187,9 @@ function formatShortDate(isoStr: string): string {
 }
 
 async function fetchWeeklyEInfoCandidates(): Promise<RawEInfoPost[]> {
+  if (weeklyCandidatesCache && Date.now() <= weeklyCandidatesCache.expiresAt) {
+    return weeklyCandidatesCache.value;
+  }
   const { html } = await safeFetchEInfoHtml(EINFO_HOME_URL);
   const nextData = extractNextData(html);
   const pageProps = (nextData?.props as Record<string, unknown> | undefined)?.pageProps as
@@ -195,7 +252,7 @@ async function fetchWeeklyEInfoCandidates(): Promise<RawEInfoPost[]> {
     const linkMatches = html.matchAll(/href="(\/node\/(\d+))"[^>]*>([^<]{6,120})</g);
     for (const m of linkMatches) {
       const id = m[2];
-      const title = m[3].trim();
+      const title = decodeHtmlEntities(m[3]).trim();
       if (!seenIds.has(id)) {
         seenIds.add(id);
         collected.push({
@@ -215,10 +272,14 @@ async function fetchWeeklyEInfoCandidates(): Promise<RawEInfoPost[]> {
   // Filter strictly to current week (~7-10 days) when enough exist, otherwise keep freshest 16
   const tenDaysAgo = Date.now() - 10 * 24 * 60 * 60 * 1000;
   const recentWeek = collected.filter((p) => new Date(p.publishTime).getTime() >= tenDaysAgo);
-  return (recentWeek.length >= 6 ? recentWeek : collected).slice(0, 14);
+  const result = (recentWeek.length >= 6 ? recentWeek : collected).slice(0, 14);
+  if (result.length > 0) {
+    weeklyCandidatesCache = { value: result, expiresAt: Date.now() + WEEKLY_CANDIDATES_TTL_MS };
+  }
+  return result;
 }
 
-async function fetchEInfoArticleChunks(url: string): Promise<{
+async function fetchEInfoArticleChunksUncached(url: string): Promise<{
   title: string;
   subtitle: string;
   publishTime: string;
@@ -268,7 +329,7 @@ async function fetchEInfoArticleChunks(url: string): Promise<{
   if (rawParagraphs.length === 0) {
     const pMatches = html.matchAll(/<p[^>]*>([\s\S]*?)<\/p>/gi);
     for (const pm of pMatches) {
-      const cleaned = pm[1].replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim();
+      const cleaned = decodeHtmlEntities(pm[1].replace(/<[^>]+>/g, ' ')).replace(/\s+/g, ' ').trim();
       if (cleaned.length >= 24) rawParagraphs.push(cleaned);
     }
   }
@@ -300,6 +361,15 @@ async function fetchEInfoArticleChunks(url: string): Promise<{
   };
 }
 
+async function fetchEInfoArticleChunks(url: string) {
+  const normalizedUrl = validateEInfoUrl(url).toString();
+  const cached = getCached(articleChunksCache, normalizedUrl);
+  if (cached) return cached;
+  const result = await fetchEInfoArticleChunksUncached(normalizedUrl);
+  setCached(articleChunksCache, normalizedUrl, result, ARTICLE_CHUNKS_TTL_MS, 80);
+  return result;
+}
+
 function cosineSimilarity(a: number[], b: number[]): number {
   const len = Math.min(a.length, b.length);
   if (len === 0) return 0;
@@ -316,10 +386,23 @@ function cosineSimilarity(a: number[], b: number[]): number {
 }
 
 async function embedTextsBatch(ai: GoogleGenAI, texts: string[]): Promise<number[][]> {
-  const vectors: number[][] = [];
-  const batchSize = 5;
-  for (let i = 0; i < texts.length; i += batchSize) {
-    const slice = texts.slice(i, i + batchSize);
+  const results: number[][] = new Array(texts.length);
+  const missingIndices: number[] = [];
+  const missingTexts: string[] = [];
+
+  for (let i = 0; i < texts.length; i++) {
+    const cached = getCached(embeddingCache, texts[i]);
+    if (cached) {
+      results[i] = cached;
+    } else {
+      missingIndices.push(i);
+      missingTexts.push(texts[i]);
+    }
+  }
+
+  const batchSize = 10;
+  for (let i = 0; i < missingTexts.length; i += batchSize) {
+    const slice = missingTexts.slice(i, i + batchSize);
     const resList = await Promise.all(
       slice.map((text) =>
         ai.models.embedContent({
@@ -328,11 +411,17 @@ async function embedTextsBatch(ai: GoogleGenAI, texts: string[]): Promise<number
         })
       )
     );
-    for (const res of resList) {
-      vectors.push(res.embeddings?.[0]?.values ?? []);
+    for (let j = 0; j < resList.length; j++) {
+      const vec = resList[j].embeddings?.[0]?.values ?? [];
+      const origIdx = missingIndices[i + j];
+      const text = missingTexts[i + j];
+      results[origIdx] = vec;
+      if (vec.length > 0) {
+        setCached(embeddingCache, text, vec, EMBEDDING_TTL_MS, 400);
+      }
     }
   }
-  return vectors;
+  return results;
 }
 
 async function startServer() {
@@ -353,7 +442,17 @@ async function startServer() {
         typeof s === 'string' && VALID_SDGS.includes(s as SdgCode)
       );
       const activeSdgs = subscribedSdgs.length > 0 ? subscribedSdgs : VALID_SDGS;
-      const rotationSeed = typeof req.body?.seedOffset === 'number' ? req.body.seedOffset : 0;
+      const rotationSeed =
+        typeof req.body?.seedOffset === 'number' && Number.isFinite(req.body.seedOffset)
+          ? Math.abs(Math.trunc(req.body.seedOffset))
+          : 0;
+
+      const weeklyCacheKey = `${[...activeSdgs].sort().join(',')}:${rotationSeed % 2}`;
+      const cachedWeekly = getCached(weeklyResponseCache, weeklyCacheKey);
+      if (cachedWeekly) {
+        res.json(cachedWeekly);
+        return;
+      }
 
       // Step 1: Retrieve current-week articles from https://www.e-info.org.tw/
       const candidates = await fetchWeeklyEInfoCandidates();
@@ -448,12 +547,14 @@ async function startServer() {
         },
       });
 
-      const generatedList = JSON.parse((geminiResp.text ?? '[]').trim()) as Array<{
-        index: number;
-        summary: string;
-        weeklyAction: string;
-        pushBody: string;
-      }>;
+      const generatedList = parseGeminiJson<
+        Array<{
+          index: number;
+          summary: string;
+          weeklyAction: string;
+          pushBody: string;
+        }>
+      >(geminiResp.text, '[]');
 
       const now = new Date();
       const items = picked.map((entry, idx) => {
@@ -472,13 +573,15 @@ async function startServer() {
         };
       });
 
-      res.json({
+      const payload = {
         weekLabel: formatTaiwanWeekLabel(now),
         fetchedAt: now.toISOString(),
         totalScanned: candidates.length,
         ragEngine: 'gemini-embedding-2 + gemini-4-hydrogen',
         items,
-      });
+      };
+      setCached(weeklyResponseCache, weeklyCacheKey, payload, WEEKLY_RESPONSE_TTL_MS, 30);
+      res.json(payload);
     } catch (err) {
       const msg = err instanceof Error ? err.message : '每週新聞 RAG 檢索失敗';
       const status = msg.includes('GEMINI_API_KEY') ? 503 : 500;
@@ -493,8 +596,16 @@ async function startServer() {
       const rawUrl = typeof req.body?.url === 'string' ? req.body.url : '';
       const hintSdg: SdgCode | undefined = VALID_SDGS.includes(req.body?.sdg) ? req.body.sdg : undefined;
 
+      const validatedUrl = validateEInfoUrl(rawUrl).toString();
+      const prophecyCacheKey = `${validatedUrl}:${hintSdg ?? ''}`;
+      const cachedProphecy = getCached(prophecyCache, prophecyCacheKey);
+      if (cachedProphecy) {
+        res.json(cachedProphecy);
+        return;
+      }
+
       // Strict SSRF-safe validation + full article retrieval from e-info.org.tw
-      const article = await fetchEInfoArticleChunks(rawUrl);
+      const article = await fetchEInfoArticleChunks(validatedUrl);
 
       // RAG Chunk Scoring using gemini-embedding-2 to retrieve highest-signal factual chunks
       const ragQuery =
@@ -591,7 +702,7 @@ ${groundedContext}
         },
       });
 
-      const parsed = JSON.parse((geminiResp.text ?? '{}').trim()) as {
+      const parsed = parseGeminiJson<{
         sdg: SdgCode;
         demonKingTitle: string;
         demonKingTaunt: string;
@@ -606,7 +717,7 @@ ${groundedContext}
           hint: string;
           explanation: string;
         }>;
-      };
+      }>(geminiResp.text, '{}');
 
       const resolvedSdg: SdgCode = VALID_SDGS.includes(parsed.sdg) ? parsed.sdg : (hintSdg ?? 'SDG13');
       if (!Array.isArray(parsed.steles) || parsed.steles.length < 5 || !Array.isArray(parsed.articleSections) || parsed.articleSections.length === 0) {
@@ -631,7 +742,7 @@ ${groundedContext}
         };
       });
 
-      res.json({
+      const resultPayload = {
         prophecyModule: {
           sdg: resolvedSdg,
           demonKingName: CANONICAL_BOSS_NAMES[resolvedSdg],
@@ -646,7 +757,9 @@ ${groundedContext}
           sourceNewsTitle: article.title,
           retrievedChunksCount: topChunks.length,
         },
-      });
+      };
+      setCached(prophecyCache, prophecyCacheKey, resultPayload, PROPHECY_TTL_MS, 60);
+      res.json(resultPayload);
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'AI 生成新聞命運預言遊戲失敗';
       const status = msg.includes('GEMINI_API_KEY')
@@ -656,6 +769,10 @@ ${groundedContext}
         : 500;
       res.status(status).json({ error: msg });
     }
+  });
+
+  app.all('/api/*', (_req, res) => {
+    res.status(404).json({ error: 'API endpoint not found' });
   });
 
   const httpServer = http.createServer(app);
@@ -675,7 +792,11 @@ ${groundedContext}
   } else {
     const distDir = path.resolve(__dirname, 'dist');
     if (fs.existsSync(distDir)) {
-      app.use(express.static(distDir));
+      app.use(
+        '/assets',
+        express.static(path.join(distDir, 'assets'), { maxAge: '365d', immutable: true })
+      );
+      app.use(express.static(distDir, { maxAge: '1h' }));
       app.get('*', (_req, res) => {
         res.sendFile(path.join(distDir, 'index.html'));
       });

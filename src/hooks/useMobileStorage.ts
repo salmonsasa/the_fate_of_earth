@@ -308,6 +308,7 @@ export function useMobileStorage() {
   }, []);
 
   const refreshWeeklyNewsFromRag = useCallback(async () => {
+    if (isRefreshingNews) return;
     setIsRefreshingNews(true);
     setNewsError(null);
     const nextOffset = state.newsSeedOffset + 1;
@@ -351,7 +352,7 @@ export function useMobileStorage() {
     } finally {
       setIsRefreshingNews(false);
     }
-  }, [state.newsSeedOffset, state.subscribedSdgs]);
+  }, [isRefreshingNews, state.newsSeedOffset, state.subscribedSdgs]);
 
   const generateProphecyFromNews = useCallback(
     async (item: WeeklyNewsItem): Promise<ProphecyModule | null> => {
@@ -490,6 +491,10 @@ export function useMobileStorage() {
     dispatchNewsNotification,
   ]);
 
+  const clearNewsError = useCallback(() => setNewsError(null), []);
+  const clearProphecyGenError = useCallback(() => setProphecyGenError(null), []);
+  const dismissPushToast = useCallback(() => setInAppPushToast(null), []);
+
   return {
     state,
     notificationPermission,
@@ -498,9 +503,9 @@ export function useMobileStorage() {
     newsError,
     generatingNewsId,
     prophecyGenError,
-    clearNewsError: () => setNewsError(null),
-    clearProphecyGenError: () => setProphecyGenError(null),
-    dismissPushToast: () => setInAppPushToast(null),
+    clearNewsError,
+    clearProphecyGenError,
+    dismissPushToast,
     unlockAchievements,
     unlockCard,
     recordJourneyResult,

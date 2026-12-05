@@ -54,6 +54,15 @@ const FAN_OFFSETS = [
 
 const SLOT_LEFT_PCT = ['0%', '35%', '70%'];
 
+function shuffleArray<T>(items: readonly T[]): T[] {
+  const arr = [...items];
+  for (let i = arr.length - 1; i > 0; i--) {
+    const j = Math.floor(Math.random() * (i + 1));
+    [arr[i], arr[j]] = [arr[j], arr[i]];
+  }
+  return arr;
+}
+
 export const DrawChallengeStage: React.FC<DrawChallengeStageProps> = ({
   isMuted,
   onToggleMute,
@@ -62,7 +71,7 @@ export const DrawChallengeStage: React.FC<DrawChallengeStageProps> = ({
   onUnlockProphecy,
 }) => {
   const [shuffledCards, setShuffledCards] = useState<TarotCard[]>(() =>
-    [...TAROT_DECK].sort(() => Math.random() - 0.5)
+    shuffleArray(TAROT_DECK)
   );
   const [subPhase, setSubPhase] = useState<DrawSubPhase>('DRAW');
   const [pickedSlot, setPickedSlot] = useState<number | null>(null);
@@ -117,7 +126,7 @@ export const DrawChallengeStage: React.FC<DrawChallengeStageProps> = ({
   const currentQuestion = questions[questionIndex];
   const sdgMeta = SDG_METADATA[selectedCard.sdg];
 
-  const handleDrawSlot = (slotIdx: number) => {
+  const handleDrawSlot = useCallback((slotIdx: number) => {
     if (subPhase !== 'DRAW' || pickedSlot !== null) return;
     const drawn = shuffledCards[slotIdx];
     setPickedSlot(slotIdx);
@@ -125,28 +134,30 @@ export const DrawChallengeStage: React.FC<DrawChallengeStageProps> = ({
     onCardDrawn(drawn);
     soundEngine.playCardDraw();
 
-    window.setTimeout(() => {
+    const t1 = window.setTimeout(() => {
       setSubPhase('INTERPRET');
-      window.setTimeout(() => {
+      const t2 = window.setTimeout(() => {
         setIsCardFlipped(true);
         soundEngine.playCardFlip();
       }, 120);
+      timersRef.current.push(t2);
     }, 260);
-  };
+    timersRef.current.push(t1);
+  }, [onCardDrawn, pickedSlot, shuffledCards, subPhase]);
 
-  const handleRandomDraw = () => {
+  const handleRandomDraw = useCallback(() => {
     const slot = Math.floor(Math.random() * shuffledCards.length);
     handleDrawSlot(slot);
-  };
+  }, [handleDrawSlot, shuffledCards.length]);
 
-  const handleStartQuiz = () => {
+  const handleStartQuiz = useCallback(() => {
     soundEngine.playChoiceSelect();
     setQuestionIndex(0);
     setSelectedOption(null);
     setShards(0);
     resetQuestionHintState();
     setSubPhase('QUIZ');
-  };
+  }, [resetQuestionHintState]);
 
   const handleOpenHintMinigame = () => {
     if (subPhase !== 'QUIZ' || hintUsed || selectedOption !== null || hintPhase !== 'CLOSED') {
@@ -155,11 +166,11 @@ export const DrawChallengeStage: React.FC<DrawChallengeStageProps> = ({
     clearAllTimers();
     soundEngine.playCardDraw();
 
-    const entries: HintCardEntry[] = [
+    const entries: HintCardEntry[] = shuffleArray([
       { uid: `target-${questionIndex}`, card: selectedCard, isTarget: true },
       { uid: `fool-a-${questionIndex}`, card: FOOL_CARD, isTarget: false },
       { uid: `fool-b-${questionIndex}`, card: FOOL_CARD, isTarget: false },
-    ].sort(() => Math.random() - 0.5);
+    ]);
 
     setHintCards(entries);
     setHintPositions([0, 1, 2]);
@@ -187,20 +198,22 @@ export const DrawChallengeStage: React.FC<DrawChallengeStageProps> = ({
     const swapStartMs = 2450;
     const swapStepMs = 340;
     const totalSwaps = 5;
+    let currentPositions = [0, 1, 2];
 
     for (let s = 0; s < totalSwaps; s++) {
+      const a = Math.floor(Math.random() * 3);
+      let b = Math.floor(Math.random() * 3);
+      while (b === a) b = (b + 1) % 3;
+      const next = [...currentPositions];
+      const tmp = next[a];
+      next[a] = next[b];
+      next[b] = tmp;
+      currentPositions = next;
+      const snapshot = [...next];
+
       const tSwap = window.setTimeout(() => {
-        setHintPositions((prev) => {
-          const next = [...prev];
-          const a = Math.floor(Math.random() * 3);
-          let b = Math.floor(Math.random() * 3);
-          while (b === a) b = (b + 1) % 3;
-          const tmp = next[a];
-          next[a] = next[b];
-          next[b] = tmp;
-          setSwappingPair([a, b]);
-          return next;
-        });
+        setHintPositions(snapshot);
+        setSwappingPair([a, b]);
         soundEngine.playCardHover();
       }, swapStartMs + s * swapStepMs);
       timersRef.current.push(tSwap);
@@ -221,11 +234,14 @@ export const DrawChallengeStage: React.FC<DrawChallengeStageProps> = ({
     setHintPhase('RESULT');
     soundEngine.playCardFlip();
 
-    if (hintCards[entryIdx]?.isTarget) {
-      window.setTimeout(() => soundEngine.playShardGain(), 260);
-    } else {
-      window.setTimeout(() => soundEngine.playWrongAnswer(), 260);
-    }
+    const tSound = window.setTimeout(() => {
+      if (hintCards[entryIdx]?.isTarget) {
+        soundEngine.playShardGain();
+      } else {
+        soundEngine.playWrongAnswer();
+      }
+    }, 260);
+    timersRef.current.push(tSound);
   };
 
   const handleCloseHintResult = () => {
@@ -241,7 +257,7 @@ export const DrawChallengeStage: React.FC<DrawChallengeStageProps> = ({
     }
   };
 
-  const handleOptionClick = (optIdx: number) => {
+  const handleOptionClick = useCallback((optIdx: number) => {
     if (subPhase !== 'QUIZ' || selectedOption !== null || hintPhase !== 'CLOSED') return;
     if (eliminatedOptions.includes(optIdx)) return;
 
@@ -266,9 +282,9 @@ export const DrawChallengeStage: React.FC<DrawChallengeStageProps> = ({
     } else {
       soundEngine.playWrongAnswer();
     }
-  };
+  }, [currentQuestion.correctIndex, eliminatedOptions, hintPhase, isEliminatingOption, selectedOption, subPhase]);
 
-  const handleNextQuestion = () => {
+  const handleNextQuestion = useCallback(() => {
     if (selectedOption === null) return;
     if (questionIndex + 1 < questions.length) {
       setQuestionIndex((prev) => prev + 1);
@@ -284,7 +300,7 @@ export const DrawChallengeStage: React.FC<DrawChallengeStageProps> = ({
         setSubPhase('QUIZ_FAIL');
       }
     }
-  };
+  }, [clearAllTimers, questionIndex, questions.length, resetQuestionHintState, selectedOption, shards]);
 
   const handleRetryChallengeOnly = () => {
     soundEngine.playChoiceSelect();
@@ -296,7 +312,7 @@ export const DrawChallengeStage: React.FC<DrawChallengeStageProps> = ({
   };
 
   const handleRedrawCard = () => {
-    const reshuffled = [...TAROT_DECK].sort(() => Math.random() - 0.5);
+    const reshuffled = shuffleArray(TAROT_DECK);
     setShuffledCards(reshuffled);
     setPickedSlot(null);
     setIsCardFlipped(false);
@@ -310,7 +326,7 @@ export const DrawChallengeStage: React.FC<DrawChallengeStageProps> = ({
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement) return;
-      if (hintPhase !== 'CLOSED') return;
+      if (e.repeat || hintPhase !== 'CLOSED') return;
 
       if (subPhase === 'DRAW' && (e.key === 'Enter' || e.key === ' ')) {
         e.preventDefault();
@@ -334,7 +350,17 @@ export const DrawChallengeStage: React.FC<DrawChallengeStageProps> = ({
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  });
+  }, [
+    currentQuestion.options,
+    eliminatedOptions,
+    handleNextQuestion,
+    handleOptionClick,
+    handleRandomDraw,
+    handleStartQuiz,
+    hintPhase,
+    selectedOption,
+    subPhase,
+  ]);
 
   const unlockedAchIds: string[] = [];
   if (shards >= 5) unlockedAchIds.push('shard-collector-5');
