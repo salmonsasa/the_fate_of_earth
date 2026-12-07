@@ -4,7 +4,7 @@ import fs from 'fs';
 import http from 'http';
 import path from 'path';
 import { fileURLToPath } from 'url';
-import { GoogleGenAI, Type } from '@google/genai';
+import { GoogleGenAI, ThinkingLevel, Type } from '@google/genai';
 
 type SdgCode = 'SDG7' | 'SDG13' | 'SDG14' | 'SDG15';
 
@@ -39,73 +39,62 @@ const CANONICAL_BOSS_NAMES: Record<SdgCode, string> = {
   SDG15: '林野與大地女神',
 };
 
-interface CacheEntry<T> {
-  value: T;
-  expiresAt: number;
-}
-
-const WEEKLY_CANDIDATES_TTL_MS = 10 * 60 * 1000;
-const EMBEDDING_TTL_MS = 60 * 60 * 1000;
-const WEEKLY_RESPONSE_TTL_MS = 10 * 60 * 1000;
-const ARTICLE_CHUNKS_TTL_MS = 30 * 60 * 1000;
-const PROPHECY_TTL_MS = 30 * 60 * 1000;
-
-let weeklyCandidatesCache: CacheEntry<RawEInfoPost[]> | null = null;
-const embeddingCache = new Map<string, CacheEntry<number[]>>();
-const weeklyResponseCache = new Map<string, CacheEntry<Record<string, unknown>>>();
-const articleChunksCache = new Map<string, CacheEntry<Awaited<ReturnType<typeof fetchEInfoArticleChunksUncached>>>>();
-const prophecyCache = new Map<string, CacheEntry<Record<string, unknown>>>();
-
-function getCached<T>(map: Map<string, CacheEntry<T>>, key: string): T | null {
-  const entry = map.get(key);
-  if (!entry) return null;
-  if (Date.now() > entry.expiresAt) {
-    map.delete(key);
-    return null;
-  }
-  return entry.value;
-}
-
-function setCached<T>(map: Map<string, CacheEntry<T>>, key: string, value: T, ttlMs: number, maxEntries = 200) {
-  if (map.size >= maxEntries) {
-    const oldestKey = map.keys().next().value;
-    if (oldestKey !== undefined) map.delete(oldestKey);
-  }
-  map.set(key, { value, expiresAt: Date.now() + ttlMs });
-}
-
-function decodeHtmlEntities(text: string): string {
-  return text
-    .replace(/&amp;/g, '&')
-    .replace(/&lt;/g, '<')
-    .replace(/&gt;/g, '>')
-    .replace(/&quot;/g, '"')
-    .replace(/&#39;|&apos;/g, "'")
-    .replace(/&nbsp;/g, ' ');
-}
-
-function parseGeminiJson<T>(rawText: string | undefined, fallback: string): T {
-  const cleaned = (rawText ?? fallback)
-    .trim()
-    .replace(/^```(?:json)?\s*/i, '')
-    .replace(/\s*```$/, '')
-    .trim();
-  return JSON.parse(cleaned || fallback) as T;
-}
+let cachedAiClient: GoogleGenAI | null = null;
+let cachedAiKey = '';
 
 function getGeminiClient(): GoogleGenAI {
   const apiKey = process.env.GEMINI_API_KEY?.trim();
   if (!apiKey) {
     throw new Error('尚未設定 GEMINI_API_KEY，請於 Settings > Secrets 面板確認環境變數。');
   }
-  return new GoogleGenAI({
-    apiKey,
-    httpOptions: {
-      headers: {
-        'User-Agent': 'aistudio-build',
+  if (!cachedAiClient || cachedAiKey !== apiKey) {
+    cachedAiClient = new GoogleGenAI({
+      apiKey,
+      httpOptions: {
+        headers: {
+          'User-Agent': 'aistudio-build',
+        },
       },
-    },
-  });
+    });
+    cachedAiKey = apiKey;
+  }
+  return cachedAiClient;
+}
+
+interface CacheEntry<T> {
+  value: T;
+  expiresAt: number;
+}
+
+const CACHE_TTL_WEEKLY_MS = 10 * 60 * 1000;
+const CACHE_TTL_ARTICLE_MS = 30 * 60 * 1000;
+const CACHE_TTL_PROPHECY_MS = 30 * 60 * 1000;
+
+interface ParsedArticle {
+  title: string;
+  subtitle: string;
+  publishTime: string;
+  byline: string;
+  url: string;
+  chunks: string[];
+}
+
+const staticQueryVectorCache = new Map<string, number[]>();
+const staticQueryInFlight = new Map<string, Promise<number[]>>();
+const docEmbeddingCache = new Map<string, number[]>();
+let weeklyCandidatesCache: CacheEntry<RawEInfoPost[]> | null = null;
+let weeklyCandidatesInFlight: Promise<RawEInfoPost[]> | null = null;
+const articleCache = new Map<string, CacheEntry<ParsedArticle>>();
+const articleInFlight = new Map<string, Promise<ParsedArticle>>();
+const prophecyCache = new Map<string, CacheEntry<Record<string, unknown>>>();
+const prophecyInFlight = new Map<string, Promise<Record<string, unknown>>>();
+
+function setBoundedMap<K, V>(map: Map<K, V>, key: K, val: V, maxEntries: number) {
+  if (map.size >= maxEntries) {
+    const oldest = map.keys().next().value;
+    if (oldest !== undefined) map.delete(oldest);
+  }
+  map.set(key, val);
 }
 
 function validateEInfoUrl(rawUrl: string): URL {
@@ -129,7 +118,7 @@ async function safeFetchEInfoHtml(targetUrl: string): Promise<{ html: string; fi
   let currentUrl = validateEInfoUrl(targetUrl).toString();
   for (let hop = 0; hop < 4; hop++) {
     const controller = new AbortController();
-    const timeout = setTimeout(() => controller.abort(), 12000);
+    const timeout = setTimeout(() => controller.abort(), 8000);
     try {
       const res = await fetch(currentUrl, {
         method: 'GET',
@@ -186,11 +175,16 @@ function formatShortDate(isoStr: string): string {
   return `${y}-${m}-${day}`;
 }
 
-async function fetchWeeklyEInfoCandidates(): Promise<RawEInfoPost[]> {
-  if (weeklyCandidatesCache && Date.now() <= weeklyCandidatesCache.expiresAt) {
+async function fetchWeeklyEInfoCandidates(forceScrape = false): Promise<RawEInfoPost[]> {
+  if (!forceScrape && weeklyCandidatesCache && weeklyCandidatesCache.expiresAt > Date.now()) {
     return weeklyCandidatesCache.value;
   }
-  const { html } = await safeFetchEInfoHtml(EINFO_HOME_URL);
+  if (!forceScrape && weeklyCandidatesInFlight) {
+    return weeklyCandidatesInFlight;
+  }
+
+  const job = (async () => {
+    const { html } = await safeFetchEInfoHtml(EINFO_HOME_URL);
   const nextData = extractNextData(html);
   const pageProps = (nextData?.props as Record<string, unknown> | undefined)?.pageProps as
     | Record<string, unknown>
@@ -252,7 +246,7 @@ async function fetchWeeklyEInfoCandidates(): Promise<RawEInfoPost[]> {
     const linkMatches = html.matchAll(/href="(\/node\/(\d+))"[^>]*>([^<]{6,120})</g);
     for (const m of linkMatches) {
       const id = m[2];
-      const title = decodeHtmlEntities(m[3]).trim();
+      const title = m[3].trim();
       if (!seenIds.has(id)) {
         seenIds.add(id);
         collected.push({
@@ -269,25 +263,38 @@ async function fetchWeeklyEInfoCandidates(): Promise<RawEInfoPost[]> {
 
   collected.sort((a, b) => new Date(b.publishTime).getTime() - new Date(a.publishTime).getTime());
 
-  // Filter strictly to current week (~7-10 days) when enough exist, otherwise keep freshest 16
+  // Filter strictly to current week (~7-10 days) when enough exist, otherwise keep freshest 14
   const tenDaysAgo = Date.now() - 10 * 24 * 60 * 60 * 1000;
   const recentWeek = collected.filter((p) => new Date(p.publishTime).getTime() >= tenDaysAgo);
   const result = (recentWeek.length >= 6 ? recentWeek : collected).slice(0, 14);
-  if (result.length > 0) {
-    weeklyCandidatesCache = { value: result, expiresAt: Date.now() + WEEKLY_CANDIDATES_TTL_MS };
-  }
+  weeklyCandidatesCache = {
+    value: result,
+    expiresAt: Date.now() + CACHE_TTL_WEEKLY_MS,
+  };
   return result;
+  })();
+
+  weeklyCandidatesInFlight = job;
+  try {
+    return await job;
+  } finally {
+    if (weeklyCandidatesInFlight === job) weeklyCandidatesInFlight = null;
+  }
 }
 
-async function fetchEInfoArticleChunksUncached(url: string): Promise<{
-  title: string;
-  subtitle: string;
-  publishTime: string;
-  byline: string;
-  url: string;
-  chunks: string[];
-}> {
-  const { html, finalUrl } = await safeFetchEInfoHtml(url);
+async function fetchEInfoArticleChunks(url: string): Promise<ParsedArticle> {
+  const normalizedUrl = validateEInfoUrl(url).toString();
+  const cached = articleCache.get(normalizedUrl);
+  if (cached && cached.expiresAt > Date.now()) {
+    return cached.value;
+  }
+  const existing = articleInFlight.get(normalizedUrl);
+  if (existing) {
+    return existing;
+  }
+
+  const job = (async (): Promise<ParsedArticle> => {
+    const { html, finalUrl } = await safeFetchEInfoHtml(normalizedUrl);
   const nextData = extractNextData(html);
   const pageProps = (nextData?.props as Record<string, unknown> | undefined)?.pageProps as
     | Record<string, unknown>
@@ -329,16 +336,16 @@ async function fetchEInfoArticleChunksUncached(url: string): Promise<{
   if (rawParagraphs.length === 0) {
     const pMatches = html.matchAll(/<p[^>]*>([\s\S]*?)<\/p>/gi);
     for (const pm of pMatches) {
-      const cleaned = decodeHtmlEntities(pm[1].replace(/<[^>]+>/g, ' ')).replace(/\s+/g, ' ').trim();
+      const cleaned = pm[1].replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim();
       if (cleaned.length >= 24) rawParagraphs.push(cleaned);
     }
   }
 
-  // Group into clean RAG chunks (~180-360 chars each)
+  // Group into balanced semantic RAG chunks (~400-520 chars each, max 14 chunks)
   const chunks: string[] = [];
   let buffer = '';
   for (const para of rawParagraphs) {
-    if ((buffer + '\n' + para).length > 360 && buffer.length > 0) {
+    if ((buffer + '\n' + para).length > 500 && buffer.length > 0) {
       chunks.push(buffer.trim());
       buffer = para;
     } else {
@@ -351,23 +358,37 @@ async function fetchEInfoArticleChunksUncached(url: string): Promise<{
     throw new Error('無法自該新聞頁面解析出足夠的內文段落。');
   }
 
-  return {
+  const parsed: ParsedArticle = {
     title,
     subtitle,
     publishTime,
     byline,
     url: finalUrl,
-    chunks: chunks.slice(0, 18),
+    chunks: chunks.slice(0, 14),
   };
-}
+  setBoundedMap(
+    articleCache,
+    normalizedUrl,
+    { value: parsed, expiresAt: Date.now() + CACHE_TTL_ARTICLE_MS },
+    40
+  );
+  setBoundedMap(
+    articleCache,
+    finalUrl,
+    { value: parsed, expiresAt: Date.now() + CACHE_TTL_ARTICLE_MS },
+    40
+  );
+  return parsed;
+  })();
 
-async function fetchEInfoArticleChunks(url: string) {
-  const normalizedUrl = validateEInfoUrl(url).toString();
-  const cached = getCached(articleChunksCache, normalizedUrl);
-  if (cached) return cached;
-  const result = await fetchEInfoArticleChunksUncached(normalizedUrl);
-  setCached(articleChunksCache, normalizedUrl, result, ARTICLE_CHUNKS_TTL_MS, 80);
-  return result;
+  articleInFlight.set(normalizedUrl, job);
+  try {
+    return await job;
+  } finally {
+    if (articleInFlight.get(normalizedUrl) === job) {
+      articleInFlight.delete(normalizedUrl);
+    }
+  }
 }
 
 function cosineSimilarity(a: number[], b: number[]): number {
@@ -385,43 +406,80 @@ function cosineSimilarity(a: number[], b: number[]): number {
   return dot / (Math.sqrt(normA) * Math.sqrt(normB));
 }
 
+async function getOrEmbedStaticQuery(ai: GoogleGenAI, queryText: string): Promise<number[]> {
+  const hit = staticQueryVectorCache.get(queryText);
+  if (hit) return hit;
+  const inflight = staticQueryInFlight.get(queryText);
+  if (inflight) return inflight;
+
+  const job = ai.models
+    .embedContent({
+      model: 'gemini-embedding-2',
+      contents: queryText,
+    })
+    .then((res) => {
+      const vec = res.embeddings?.[0]?.values ?? [];
+      if (vec.length > 0) staticQueryVectorCache.set(queryText, vec);
+      return vec;
+    })
+    .finally(() => {
+      staticQueryInFlight.delete(queryText);
+    });
+
+  staticQueryInFlight.set(queryText, job);
+  return job;
+}
+
 async function embedTextsBatch(ai: GoogleGenAI, texts: string[]): Promise<number[][]> {
   const results: number[][] = new Array(texts.length);
   const missingIndices: number[] = [];
-  const missingTexts: string[] = [];
 
   for (let i = 0; i < texts.length; i++) {
-    const cached = getCached(embeddingCache, texts[i]);
+    const cached = docEmbeddingCache.get(texts[i]);
     if (cached) {
       results[i] = cached;
     } else {
       missingIndices.push(i);
-      missingTexts.push(texts[i]);
     }
   }
 
-  const batchSize = 10;
-  for (let i = 0; i < missingTexts.length; i += batchSize) {
-    const slice = missingTexts.slice(i, i + batchSize);
+  const batchSize = 14;
+  for (let i = 0; i < missingIndices.length; i += batchSize) {
+    const sliceIndices = missingIndices.slice(i, i + batchSize);
     const resList = await Promise.all(
-      slice.map((text) =>
+      sliceIndices.map((idx) =>
         ai.models.embedContent({
           model: 'gemini-embedding-2',
-          contents: text,
+          contents: texts[idx],
         })
       )
     );
-    for (let j = 0; j < resList.length; j++) {
-      const vec = resList[j].embeddings?.[0]?.values ?? [];
-      const origIdx = missingIndices[i + j];
-      const text = missingTexts[i + j];
+    sliceIndices.forEach((origIdx, pos) => {
+      const vec = resList[pos]?.embeddings?.[0]?.values ?? [];
       results[origIdx] = vec;
       if (vec.length > 0) {
-        setCached(embeddingCache, text, vec, EMBEDDING_TTL_MS, 400);
+        setBoundedMap(docEmbeddingCache, texts[origIdx], vec, 320);
       }
-    }
+    });
   }
   return results;
+}
+
+const PROPHECY_RAG_QUERY =
+  '環境事件背景 核心數據與統計 政策或生態危機 影響對象 永續解方與公民行動';
+
+async function warmArticleAndQuery(ai: GoogleGenAI, rawUrl: string): Promise<void> {
+  try {
+    const [article] = await Promise.all([
+      fetchEInfoArticleChunks(rawUrl),
+      getOrEmbedStaticQuery(ai, PROPHECY_RAG_QUERY),
+    ]);
+    if (article.chunks.length > 8) {
+      await embedTextsBatch(ai, article.chunks);
+    }
+  } catch {
+    // Non-blocking pre-warm; ignore background failures
+  }
 }
 
 async function startServer() {
@@ -442,17 +500,7 @@ async function startServer() {
         typeof s === 'string' && VALID_SDGS.includes(s as SdgCode)
       );
       const activeSdgs = subscribedSdgs.length > 0 ? subscribedSdgs : VALID_SDGS;
-      const rotationSeed =
-        typeof req.body?.seedOffset === 'number' && Number.isFinite(req.body.seedOffset)
-          ? Math.abs(Math.trunc(req.body.seedOffset))
-          : 0;
-
-      const weeklyCacheKey = `${[...activeSdgs].sort().join(',')}:${rotationSeed % 2}`;
-      const cachedWeekly = getCached(weeklyResponseCache, weeklyCacheKey);
-      if (cachedWeekly) {
-        res.json(cachedWeekly);
-        return;
-      }
+      const rotationSeed = typeof req.body?.seedOffset === 'number' ? req.body.seedOffset : 0;
 
       // Step 1: Retrieve current-week articles from https://www.e-info.org.tw/
       const candidates = await fetchWeeklyEInfoCandidates();
@@ -461,14 +509,15 @@ async function startServer() {
         return;
       }
 
-      // Step 2: RAG Vector Embedding & Cosine Similarity Ranking
+      // Step 2: Parallel RAG Vector Embedding (query vectors cached in RAM, candidate embeddings cached)
       const queryStrings = activeSdgs.map((s) => SDG_RAG_QUERIES[s]);
       const docStrings = candidates.map(
         (c) => `${c.title}\n分類：${c.category}\n摘要：${c.preview || c.title}`
       );
-      const allVecs = await embedTextsBatch(ai, [...queryStrings, ...docStrings]);
-      const queryVecs = allVecs.slice(0, activeSdgs.length);
-      const docVecs = allVecs.slice(activeSdgs.length);
+      const [queryVecs, docVecs] = await Promise.all([
+        Promise.all(queryStrings.map((q) => getOrEmbedStaticQuery(ai, q))),
+        embedTextsBatch(ai, docStrings),
+      ]);
 
       // Rank candidates against active SDGs
       const scored = candidates.map((post, idx) => {
@@ -509,7 +558,7 @@ async function startServer() {
         pickedIds.add(item.post.id);
       }
 
-      // Step 3: Grounded Synthesis using gemini-4-hydrogen
+      // Step 3: Low-latency Grounded Synthesis using gemini-4-hydrogen (ThinkingLevel.LOW)
       const contextPayload = picked.map((p, idx) => ({
         index: idx,
         id: p.post.id,
@@ -523,13 +572,12 @@ async function startServer() {
       const geminiResp = await ai.models.generateContent({
         model: 'gemini-4-hydrogen',
         contents: `以下是透過 RAG 向量檢索自「環境資訊中心 (e-info.org.tw)」取得的本週真實新聞：\n${JSON.stringify(
-          contextPayload,
-          null,
-          2
-        )}\n\n請僅依據上述每則新聞的標題與已知資訊，以繁體中文生成精準且不誇大的每週新聞導讀（summary 約 55-85 字）、本週永續小行動（weeklyAction 約 20-35 字），以及推播通知短語（pushBody 約 20-35 字）。嚴禁捏造原文未提到的數據。`,
+          contextPayload
+        )}\n\n請僅依據上述每則新聞資訊，以繁體中文快速撰寫精準不誇大的導讀（summary 約 50-80 字）、本週永續小行動（weeklyAction 約 20-35 字）與推播短語（pushBody 約 20-32 字）。`,
         config: {
+          thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
           systemInstruction:
-            '你是永續發展目標（SDGs）新聞策展編輯。你只能依據提供的檢索結果撰寫繁體中文導讀與行動建議，禁止編造無根據的數字或事件。',
+            '你是永續發展目標（SDGs）新聞策展編輯。只能依據提供的檢索結果撰寫繁體中文導讀與行動建議，禁止編造數據。',
           responseMimeType: 'application/json',
           responseSchema: {
             type: Type.ARRAY,
@@ -547,14 +595,12 @@ async function startServer() {
         },
       });
 
-      const generatedList = parseGeminiJson<
-        Array<{
-          index: number;
-          summary: string;
-          weeklyAction: string;
-          pushBody: string;
-        }>
-      >(geminiResp.text, '[]');
+      const generatedList = JSON.parse((geminiResp.text ?? '[]').trim()) as Array<{
+        index: number;
+        summary: string;
+        weeklyAction: string;
+        pushBody: string;
+      }>;
 
       const now = new Date();
       const items = picked.map((entry, idx) => {
@@ -573,15 +619,18 @@ async function startServer() {
         };
       });
 
-      const payload = {
+      // Silently pre-warm top 2 recommended articles in background for instant Prophecy generation
+      items.slice(0, 2).forEach((item) => {
+        void warmArticleAndQuery(ai, item.url);
+      });
+
+      res.json({
         weekLabel: formatTaiwanWeekLabel(now),
         fetchedAt: now.toISOString(),
         totalScanned: candidates.length,
-        ragEngine: 'gemini-embedding-2 + gemini-4-hydrogen',
+        ragEngine: 'gemini-embedding-2 + gemini-4-hydrogen (fast-rag)',
         items,
-      };
-      setCached(weeklyResponseCache, weeklyCacheKey, payload, WEEKLY_RESPONSE_TTL_MS, 30);
-      res.json(payload);
+      });
     } catch (err) {
       const msg = err instanceof Error ? err.message : '每週新聞 RAG 檢索失敗';
       const status = msg.includes('GEMINI_API_KEY') ? 503 : 500;
@@ -589,177 +638,211 @@ async function startServer() {
     }
   });
 
-  // 2. AI News-to-Prophecy Game Generator (reads full article -> RAG chunk retrieval -> generates 3D ProphecyModule)
+  // Optional background pre-warm endpoint so clicking AI Prophecy is near-instant
+  app.post('/api/news/prefetch', async (req, res) => {
+    try {
+      const ai = getGeminiClient();
+      const urls = Array.isArray(req.body?.urls)
+        ? (req.body.urls as unknown[]).filter((u): u is string => typeof u === 'string').slice(0, 3)
+        : [];
+      await Promise.all(urls.map((u) => warmArticleAndQuery(ai, u)));
+      res.json({ warmed: urls.length });
+    } catch {
+      res.json({ warmed: 0 });
+    }
+  });
+
+  // 2. AI News-to-Prophecy Game Generator (Cached + Deduplicated + Parallel RAG + ThinkingLevel.LOW)
   app.post('/api/news/generate-prophecy', async (req, res) => {
     try {
       const ai = getGeminiClient();
       const rawUrl = typeof req.body?.url === 'string' ? req.body.url : '';
       const hintSdg: SdgCode | undefined = VALID_SDGS.includes(req.body?.sdg) ? req.body.sdg : undefined;
+      const normalizedUrl = validateEInfoUrl(rawUrl).toString();
 
-      const validatedUrl = validateEInfoUrl(rawUrl).toString();
-      const prophecyCacheKey = `${validatedUrl}:${hintSdg ?? ''}`;
-      const cachedProphecy = getCached(prophecyCache, prophecyCacheKey);
-      if (cachedProphecy) {
-        res.json(cachedProphecy);
+      // Instant return if already cached in server memory
+      const cachedProphecy = prophecyCache.get(normalizedUrl);
+      if (cachedProphecy && cachedProphecy.expiresAt > Date.now()) {
+        res.json({ prophecyModule: cachedProphecy.value, cached: true });
         return;
       }
 
-      // Strict SSRF-safe validation + full article retrieval from e-info.org.tw
-      const article = await fetchEInfoArticleChunks(validatedUrl);
+      // Deduplicate concurrent generation requests for the same article
+      let job = prophecyInFlight.get(normalizedUrl);
+      if (!job) {
+        job = (async (): Promise<Record<string, unknown>> => {
+          // Fetch & parse article (uses articleCache if pre-warmed!)
+          const article = await fetchEInfoArticleChunks(normalizedUrl);
 
-      // RAG Chunk Scoring using gemini-embedding-2 to retrieve highest-signal factual chunks
-      const ragQuery =
-        '環境事件背景 核心數據與統計 政策或生態危機 影響對象 永續解方與公民行動';
-      const vecs = await embedTextsBatch(ai, [ragQuery, ...article.chunks]);
-      const queryVec = vecs[0];
-      const chunkVecs = vecs.slice(1);
+          let selectedChunks: string[];
+          if (article.chunks.length <= 8) {
+            // Short/standard article: all chunks fit directly in context, skipping unnecessary embedding round-trip
+            selectedChunks = article.chunks;
+          } else {
+            // Long article: run cached query embedding + chunk embeddings in a single parallel batch
+            const [queryVec, chunkVecs] = await Promise.all([
+              getOrEmbedStaticQuery(ai, PROPHECY_RAG_QUERY),
+              embedTextsBatch(ai, article.chunks),
+            ]);
+            const scoredChunks = article.chunks.map((text, idx) => ({
+              idx,
+              text,
+              score: cosineSimilarity(chunkVecs[idx] ?? [], queryVec),
+            }));
+            selectedChunks = [...scoredChunks]
+              .sort((a, b) => b.score - a.score)
+              .slice(0, 8)
+              .sort((a, b) => a.idx - b.idx)
+              .map((c) => c.text);
+          }
 
-      const scoredChunks = article.chunks.map((text, idx) => ({
-        idx,
-        text,
-        score: cosineSimilarity(chunkVecs[idx] ?? [], queryVec),
-      }));
+          const groundedContext = selectedChunks.map((text, i) => `[段落 ${i + 1}]\n${text}`).join('\n\n');
 
-      // Keep top 10 highest-relevance chunks sorted back into natural reading order
-      const topChunks = [...scoredChunks]
-        .sort((a, b) => b.score - a.score)
-        .slice(0, 10)
-        .sort((a, b) => a.idx - b.idx);
+          const geminiResp = await ai.models.generateContent({
+            model: 'gemini-4-hydrogen',
+            contents: `依據以下「環境資訊中心」新聞段落，生成《地球的命運》3D 命運預言關卡。
 
-      const groundedContext = topChunks.map((c, i) => `[段落 ${i + 1}]\n${c.text}`).join('\n\n');
+標題：${article.title}
+發布：${formatShortDate(article.publishTime)}｜來源：${article.byline}
+${hintSdg ? `參考主題：${hintSdg}` : ''}
 
-      const geminiResp = await ai.models.generateContent({
-        model: 'gemini-4-hydrogen',
-        contents: `請讀取以下透過 RAG 自「環境資訊中心（e-info.org.tw）」擷取的新聞文章段落，為《地球的命運》3D 命運預言戰場生成一個完整的「新聞命運預言關卡」。
-
-新聞標題：${article.title}
-發布時間：${formatShortDate(article.publishTime)}
-署名來源：${article.byline}
-${hintSdg ? `參考主題方向：${hintSdg}` : ''}
-
-檢索出的新聞原文關鍵段落：
+新聞關鍵段落：
 ${groundedContext}
 
-設計規則（務必嚴格遵守）：
-1. sdg：從 "SDG7"（可負擔的潔淨能源）、"SDG13"（氣候行動）、"SDG14"（保育海洋生態）、"SDG15"（保育陸域生態）中選擇最貼合這篇新聞的一項。
-2. articleTitle：以「神諭典籍：」開頭的繁體中文標題。
-3. articleSubtitle：簡短說明這是根據環境資訊中心本週新聞生成的試煉典籍。
-4. articleSections：整理為 3 個結構化段落（每段含 heading 與 body 100–160 字），完整涵蓋新聞的起因、關鍵事實/數據與解方，讓玩家戰前閱讀與書櫃複習。
-5. steles：必須生成剛好 5 題立碑試煉（steleTitle 如「第一座立碑 · ○○之銘」、question、4 個 options、correctIndex 0-3、hint 給玩家打擊魔王後查看的線索、explanation 答對解說）。每一題的正確答案都必須明確能在 articleSections 中找到依據！
-6. demonKingTitle 與 demonKingTaunt：結合本則新聞的環境挑戰撰寫 1 句魔王稱號與 1 句魔王挑釁台詞（繁體中文）。`,
-        config: {
-          systemInstruction:
-            '你是永續塔羅遊戲關卡設計師。請嚴格依據新聞原文段落產出結構化繁體中文題庫與閱讀典籍，不得編造新聞未提及的統計數字。',
-          responseMimeType: 'application/json',
-          responseSchema: {
-            type: Type.OBJECT,
-            properties: {
-              sdg: { type: Type.STRING, enum: ['SDG7', 'SDG13', 'SDG14', 'SDG15'] },
-              demonKingTitle: { type: Type.STRING },
-              demonKingTaunt: { type: Type.STRING },
-              articleTitle: { type: Type.STRING },
-              articleSubtitle: { type: Type.STRING },
-              articleSections: {
-                type: Type.ARRAY,
-                items: {
-                  type: Type.OBJECT,
-                  properties: {
-                    heading: { type: Type.STRING },
-                    body: { type: Type.STRING },
-                  },
-                  required: ['heading', 'body'],
-                },
-              },
-              steles: {
-                type: Type.ARRAY,
-                items: {
-                  type: Type.OBJECT,
-                  properties: {
-                    steleTitle: { type: Type.STRING },
-                    question: { type: Type.STRING },
-                    options: {
-                      type: Type.ARRAY,
-                      items: { type: Type.STRING },
+要求（繁體中文、嚴格依原文事實不捏造數據）：
+- sdg：選最貼合的 "SDG7"、"SDG13"、"SDG14" 或 "SDG15"
+- articleTitle：以「神諭典籍：」開頭
+- articleSubtitle：簡述此為本週環境新聞試煉典籍
+- articleSections：剛好 3 段（heading 與 body 90–140 字），涵蓋起因、關鍵事實與解方
+- steles：剛好 5 題（steleTitle 如「第一座立碑 · ○○之銘」、question、4 個 options、correctIndex 0-3、hint 線索、explanation 解說），正確答案須可在 articleSections 中找到
+- demonKingTitle 與 demonKingTaunt：結合新聞主題各 1 句`,
+            config: {
+              thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+              systemInstruction:
+                '你是永續塔羅遊戲關卡設計師。請嚴格依據新聞段落快速產出精準繁體中文 JSON 題庫與典籍，不得編造未提及數字。',
+              responseMimeType: 'application/json',
+              responseSchema: {
+                type: Type.OBJECT,
+                properties: {
+                  sdg: { type: Type.STRING, enum: ['SDG7', 'SDG13', 'SDG14', 'SDG15'] },
+                  demonKingTitle: { type: Type.STRING },
+                  demonKingTaunt: { type: Type.STRING },
+                  articleTitle: { type: Type.STRING },
+                  articleSubtitle: { type: Type.STRING },
+                  articleSections: {
+                    type: Type.ARRAY,
+                    items: {
+                      type: Type.OBJECT,
+                      properties: {
+                        heading: { type: Type.STRING },
+                        body: { type: Type.STRING },
+                      },
+                      required: ['heading', 'body'],
                     },
-                    correctIndex: { type: Type.INTEGER },
-                    hint: { type: Type.STRING },
-                    explanation: { type: Type.STRING },
                   },
-                  required: ['steleTitle', 'question', 'options', 'correctIndex', 'hint', 'explanation'],
+                  steles: {
+                    type: Type.ARRAY,
+                    items: {
+                      type: Type.OBJECT,
+                      properties: {
+                        steleTitle: { type: Type.STRING },
+                        question: { type: Type.STRING },
+                        options: {
+                          type: Type.ARRAY,
+                          items: { type: Type.STRING },
+                        },
+                        correctIndex: { type: Type.INTEGER },
+                        hint: { type: Type.STRING },
+                        explanation: { type: Type.STRING },
+                      },
+                      required: ['steleTitle', 'question', 'options', 'correctIndex', 'hint', 'explanation'],
+                    },
+                  },
                 },
+                required: [
+                  'sdg',
+                  'demonKingTitle',
+                  'demonKingTaunt',
+                  'articleTitle',
+                  'articleSubtitle',
+                  'articleSections',
+                  'steles',
+                ],
               },
             },
-            required: [
-              'sdg',
-              'demonKingTitle',
-              'demonKingTaunt',
-              'articleTitle',
-              'articleSubtitle',
-              'articleSections',
-              'steles',
-            ],
-          },
-        },
-      });
+          });
 
-      const parsed = parseGeminiJson<{
-        sdg: SdgCode;
-        demonKingTitle: string;
-        demonKingTaunt: string;
-        articleTitle: string;
-        articleSubtitle: string;
-        articleSections: Array<{ heading: string; body: string }>;
-        steles: Array<{
-          steleTitle: string;
-          question: string;
-          options: string[];
-          correctIndex: number;
-          hint: string;
-          explanation: string;
-        }>;
-      }>(geminiResp.text, '{}');
+          const parsed = JSON.parse((geminiResp.text ?? '{}').trim()) as {
+            sdg: SdgCode;
+            demonKingTitle: string;
+            demonKingTaunt: string;
+            articleTitle: string;
+            articleSubtitle: string;
+            articleSections: Array<{ heading: string; body: string }>;
+            steles: Array<{
+              steleTitle: string;
+              question: string;
+              options: string[];
+              correctIndex: number;
+              hint: string;
+              explanation: string;
+            }>;
+          };
 
-      const resolvedSdg: SdgCode = VALID_SDGS.includes(parsed.sdg) ? parsed.sdg : (hintSdg ?? 'SDG13');
-      if (!Array.isArray(parsed.steles) || parsed.steles.length < 5 || !Array.isArray(parsed.articleSections) || parsed.articleSections.length === 0) {
-        throw new Error('AI 生成的命運預言題庫格式不完整，請再試一次。');
+          const resolvedSdg: SdgCode = VALID_SDGS.includes(parsed.sdg) ? parsed.sdg : (hintSdg ?? 'SDG13');
+          if (!Array.isArray(parsed.steles) || parsed.steles.length < 5 || !Array.isArray(parsed.articleSections) || parsed.articleSections.length === 0) {
+            throw new Error('AI 生成的命運預言題庫格式不完整，請再試一次。');
+          }
+
+          const normalizedSteles = parsed.steles.slice(0, 5).map((st, i) => {
+            const opts = Array.isArray(st.options) ? st.options.slice(0, 4) : [];
+            while (opts.length < 4) opts.push(`選項 ${opts.length + 1}`);
+            const safeIdx =
+              typeof st.correctIndex === 'number' && st.correctIndex >= 0 && st.correctIndex < 4
+                ? st.correctIndex
+                : 0;
+            return {
+              id: `ai-stele-${Date.now()}-${i}`,
+              steleTitle: st.steleTitle || `第 ${i + 1} 座立碑`,
+              question: st.question,
+              options: opts,
+              correctIndex: safeIdx,
+              hint: st.hint || '提示：請前往戰場兩側書櫃翻閱新聞典籍找尋答案。',
+              explanation: st.explanation || '已驗證新聞關鍵線索並成功淨化此立碑！',
+            };
+          });
+
+          const resultModule: Record<string, unknown> = {
+            sdg: resolvedSdg,
+            demonKingName: CANONICAL_BOSS_NAMES[resolvedSdg],
+            demonKingTitle: parsed.demonKingTitle,
+            demonKingTaunt: parsed.demonKingTaunt,
+            articleTitle: parsed.articleTitle,
+            articleSubtitle: parsed.articleSubtitle,
+            articleSections: parsed.articleSections.slice(0, 4),
+            steles: normalizedSteles,
+            isAiProphecy: true,
+            sourceNewsUrl: article.url,
+            sourceNewsTitle: article.title,
+            retrievedChunksCount: selectedChunks.length,
+          };
+
+          setBoundedMap(
+            prophecyCache,
+            normalizedUrl,
+            { value: resultModule, expiresAt: Date.now() + CACHE_TTL_PROPHECY_MS },
+            30
+          );
+          return resultModule;
+        })().finally(() => {
+          prophecyInFlight.delete(normalizedUrl);
+        });
+
+        prophecyInFlight.set(normalizedUrl, job);
       }
 
-      const normalizedSteles = parsed.steles.slice(0, 5).map((st, i) => {
-        const opts = Array.isArray(st.options) ? st.options.slice(0, 4) : [];
-        while (opts.length < 4) opts.push(`選項 ${opts.length + 1}`);
-        const safeIdx =
-          typeof st.correctIndex === 'number' && st.correctIndex >= 0 && st.correctIndex < 4
-            ? st.correctIndex
-            : 0;
-        return {
-          id: `ai-stele-${Date.now()}-${i}`,
-          steleTitle: st.steleTitle || `第 ${i + 1} 座立碑`,
-          question: st.question,
-          options: opts,
-          correctIndex: safeIdx,
-          hint: st.hint || '提示：請前往戰場兩側書櫃翻閱新聞典籍找尋答案。',
-          explanation: st.explanation || '已驗證新聞關鍵線索並成功淨化此立碑！',
-        };
-      });
-
-      const resultPayload = {
-        prophecyModule: {
-          sdg: resolvedSdg,
-          demonKingName: CANONICAL_BOSS_NAMES[resolvedSdg],
-          demonKingTitle: parsed.demonKingTitle,
-          demonKingTaunt: parsed.demonKingTaunt,
-          articleTitle: parsed.articleTitle,
-          articleSubtitle: parsed.articleSubtitle,
-          articleSections: parsed.articleSections.slice(0, 4),
-          steles: normalizedSteles,
-          isAiProphecy: true,
-          sourceNewsUrl: article.url,
-          sourceNewsTitle: article.title,
-          retrievedChunksCount: topChunks.length,
-        },
-      };
-      setCached(prophecyCache, prophecyCacheKey, resultPayload, PROPHECY_TTL_MS, 60);
-      res.json(resultPayload);
+      const prophecyModule = await job;
+      res.json({ prophecyModule, cached: false });
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'AI 生成新聞命運預言遊戲失敗';
       const status = msg.includes('GEMINI_API_KEY')
@@ -769,10 +852,6 @@ ${groundedContext}
         : 500;
       res.status(status).json({ error: msg });
     }
-  });
-
-  app.all('/api/*', (_req, res) => {
-    res.status(404).json({ error: 'API endpoint not found' });
   });
 
   const httpServer = http.createServer(app);
@@ -792,11 +871,7 @@ ${groundedContext}
   } else {
     const distDir = path.resolve(__dirname, 'dist');
     if (fs.existsSync(distDir)) {
-      app.use(
-        '/assets',
-        express.static(path.join(distDir, 'assets'), { maxAge: '365d', immutable: true })
-      );
-      app.use(express.static(distDir, { maxAge: '1h' }));
+      app.use(express.static(distDir));
       app.get('*', (_req, res) => {
         res.sendFile(path.join(distDir, 'index.html'));
       });

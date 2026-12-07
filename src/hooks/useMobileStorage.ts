@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   ProphecyModule,
   SDG_METADATA,
@@ -48,6 +48,36 @@ export interface MobileStorageState {
 }
 
 const STORAGE_KEY = 'earth_fate_sdg_tarot_v2';
+const PROPHECY_CACHE_STORAGE_KEY = 'earth_fate_prophecy_cache_v1';
+const MAX_CACHED_PROPHECIES = 10;
+
+interface CachedProphecyEntry {
+  url: string;
+  cachedAt: number;
+  module: ProphecyModule;
+}
+
+function loadProphecyCache(): Record<string, CachedProphecyEntry> {
+  try {
+    const raw = localStorage.getItem(PROPHECY_CACHE_STORAGE_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw) as Record<string, CachedProphecyEntry>;
+    return parsed && typeof parsed === 'object' ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+
+function saveProphecyCache(cache: Record<string, CachedProphecyEntry>) {
+  try {
+    const entries = Object.entries(cache)
+      .sort((a, b) => b[1].cachedAt - a[1].cachedAt)
+      .slice(0, MAX_CACHED_PROPHECIES);
+    localStorage.setItem(PROPHECY_CACHE_STORAGE_KEY, JSON.stringify(Object.fromEntries(entries)));
+  } catch {
+    // Ignore storage quota errors
+  }
+}
 
 export function getCurrentWeekKey(date = new Date()): string {
   const temp = new Date(Date.UTC(date.getFullYear(), date.getMonth(), date.getDate()));
@@ -124,6 +154,14 @@ export function buildMobileWidgetUrl(params: {
   return url.toString();
 }
 
+export function buildStickerPackUrl(sdg?: SdgCode): string {
+  if (typeof window === 'undefined') return '';
+  const url = new URL(window.location.origin + window.location.pathname);
+  url.searchParams.set('stickers', '1');
+  if (sdg) url.searchParams.set('sdg', sdg);
+  return url.toString();
+}
+
 export function useMobileStorage() {
   const [state, setState] = useState<MobileStorageState>(() => {
     try {
@@ -180,6 +218,10 @@ export function useMobileStorage() {
   const [newsError, setNewsError] = useState<string | null>(null);
   const [generatingNewsId, setGeneratingNewsId] = useState<string | null>(null);
   const [prophecyGenError, setProphecyGenError] = useState<string | null>(null);
+  const [cachedProphecies, setCachedProphecies] = useState<Record<string, CachedProphecyEntry>>(
+    () => loadProphecyCache()
+  );
+  const prefetchedUrlsRef = useRef<Set<string>>(new Set());
 
   useEffect(() => {
     try {
@@ -308,7 +350,6 @@ export function useMobileStorage() {
   }, []);
 
   const refreshWeeklyNewsFromRag = useCallback(async () => {
-    if (isRefreshingNews) return;
     setIsRefreshingNews(true);
     setNewsError(null);
     const nextOffset = state.newsSeedOffset + 1;
@@ -352,12 +393,35 @@ export function useMobileStorage() {
     } finally {
       setIsRefreshingNews(false);
     }
-  }, [isRefreshingNews, state.newsSeedOffset, state.subscribedSdgs]);
+  }, [state.newsSeedOffset, state.subscribedSdgs]);
+
+  const prefetchWeeklyArticles = useCallback(async (urls: string[]) => {
+    const freshUrls = urls
+      .filter((u) => typeof u === 'string' && u.startsWith('https://') && !prefetchedUrlsRef.current.has(u))
+      .slice(0, 3);
+    if (freshUrls.length === 0) return;
+    freshUrls.forEach((u) => prefetchedUrlsRef.current.add(u));
+    try {
+      await fetch('/api/news/prefetch', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ urls: freshUrls }),
+      });
+    } catch {
+      // Non-blocking warm-up failure is safe to ignore
+    }
+  }, []);
 
   const generateProphecyFromNews = useCallback(
     async (item: WeeklyNewsItem): Promise<ProphecyModule | null> => {
-      setGeneratingNewsId(item.id);
       setProphecyGenError(null);
+      const cachedHit = cachedProphecies[item.url];
+      if (cachedHit?.module) {
+        markNewsRead(item.id);
+        return cachedHit.module;
+      }
+
+      setGeneratingNewsId(item.id);
       try {
         const res = await fetch('/api/news/generate-prophecy', {
           method: 'POST',
@@ -374,8 +438,19 @@ export function useMobileStorage() {
         if (!res.ok || !data.prophecyModule) {
           throw new Error(data.error || `AI 生成命運預言失敗（HTTP ${res.status}）`);
         }
+
+        const mod = data.prophecyModule;
+        setCachedProphecies((prev) => {
+          const next = {
+            ...prev,
+            [item.url]: { url: item.url, cachedAt: Date.now(), module: mod },
+          };
+          saveProphecyCache(next);
+          return next;
+        });
+
         markNewsRead(item.id);
-        return data.prophecyModule;
+        return mod;
       } catch (err) {
         setProphecyGenError(
           err instanceof Error ? err.message : 'AI 讀取新聞並生成命運預言遊戲失敗'
@@ -385,7 +460,7 @@ export function useMobileStorage() {
         setGeneratingNewsId(null);
       }
     },
-    [markNewsRead]
+    [cachedProphecies, markNewsRead]
   );
 
   const dispatchNewsNotification = useCallback(
@@ -491,10 +566,6 @@ export function useMobileStorage() {
     dispatchNewsNotification,
   ]);
 
-  const clearNewsError = useCallback(() => setNewsError(null), []);
-  const clearProphecyGenError = useCallback(() => setProphecyGenError(null), []);
-  const dismissPushToast = useCallback(() => setInAppPushToast(null), []);
-
   return {
     state,
     notificationPermission,
@@ -503,9 +574,10 @@ export function useMobileStorage() {
     newsError,
     generatingNewsId,
     prophecyGenError,
-    clearNewsError,
-    clearProphecyGenError,
-    dismissPushToast,
+    cachedProphecyUrls: Object.keys(cachedProphecies),
+    clearNewsError: () => setNewsError(null),
+    clearProphecyGenError: () => setProphecyGenError(null),
+    dismissPushToast: () => setInAppPushToast(null),
     unlockAchievements,
     unlockCard,
     recordJourneyResult,
@@ -515,6 +587,7 @@ export function useMobileStorage() {
     toggleSavedNews,
     markNewsRead,
     refreshWeeklyNewsFromRag,
+    prefetchWeeklyArticles,
     generateProphecyFromNews,
     enableWeeklyPush,
     disableWeeklyPush,

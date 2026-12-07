@@ -31,16 +31,12 @@ import {
   BOOKSHELF_COORDS,
   BOSS_POS,
   STELE_COORDS,
-  buildArenaExtraProps,
-  buildDesertDunes,
-  buildFloatingSkyRelics,
   buildPlayerGuardian,
-  buildThemeBookshelves,
   buildThemeBoss,
-  buildThemeSteles,
   createContactShadowTexture,
   createCrackedDesertTextures,
   createMagicCircleTexture,
+  createRuneSlabTextures,
   createSkyDomeTexture,
 } from './prophecyArenaBuilders';
 
@@ -147,17 +143,6 @@ export const ProphecyArena3D: React.FC<ProphecyArena3DProps> = ({
 
   const callbacksRef = useRef({ onBattleVictory, onBattleDefeat });
   callbacksRef.current = { onBattleVictory, onBattleDefeat };
-  const modRef = useRef(mod);
-  modRef.current = mod;
-  const uiTimersRef = useRef<number[]>([]);
-  const attackCooldownEndRef = useRef(0);
-
-  useEffect(() => {
-    return () => {
-      uiTimersRef.current.forEach((id) => window.clearTimeout(id));
-      uiTimersRef.current = [];
-    };
-  }, []);
 
   useEffect(() => {
     const isPaused = activeSteleIndex !== null || bookshelfOpen;
@@ -168,28 +153,29 @@ export const ProphecyArena3D: React.FC<ProphecyArena3DProps> = ({
     }
   }, [activeSteleIndex, bookshelfOpen]);
 
-  const applyPlayerDamage = useCallback((amount: number, reason: string) => {
-    if (finishedRef.current) return;
-    const nextHp = Math.max(0, hpRef.current - amount);
-    hpRef.current = nextHp;
-    setHp(nextHp);
-    setHurtFlash(true);
-    playerHitTriggerRef.current = true;
-    cameraShakeRef.current = 0.52;
-    soundEngine.playPlayerHurt();
-    setBannerNotice(reason);
-    const tHurt = window.setTimeout(() => setHurtFlash(false), 320);
-    uiTimersRef.current.push(tHurt);
+  const applyPlayerDamage = useCallback(
+    (amount: number, reason: string) => {
+      if (finishedRef.current) return;
+      const nextHp = Math.max(0, hpRef.current - amount);
+      hpRef.current = nextHp;
+      setHp(nextHp);
+      setHurtFlash(true);
+      playerHitTriggerRef.current = true;
+      cameraShakeRef.current = 0.52;
+      soundEngine.playPlayerHurt();
+      setBannerNotice(reason);
+      window.setTimeout(() => setHurtFlash(false), 320);
 
-    if (nextHp <= 0) {
-      finishedRef.current = true;
-      const solvedCount = solvedRef.current.filter(Boolean).length;
-      const tDefeat = window.setTimeout(() => {
-        callbacksRef.current.onBattleDefeat(solvedCount);
-      }, 650);
-      uiTimersRef.current.push(tDefeat);
-    }
-  }, []);
+      if (nextHp <= 0) {
+        finishedRef.current = true;
+        const solvedCount = solvedRef.current.filter(Boolean).length;
+        window.setTimeout(() => {
+          callbacksRef.current.onBattleDefeat(solvedCount);
+        }, 650);
+      }
+    },
+    []
+  );
 
   const grantHintFromBossHit = useCallback(() => {
     const unsolvedIndices = solvedRef.current
@@ -201,12 +187,12 @@ export const ProphecyArena3D: React.FC<ProphecyArena3DProps> = ({
       unlockedHintsRef.current = { ...unlockedHintsRef.current, [targetIdx]: true };
       setUnlockedHints({ ...unlockedHintsRef.current });
       setBannerNotice(
-        `成功重創大魔王！獲得「${modRef.current.steles[targetIdx].steleTitle}」線索提示，開啟該立碑即可查看。`
+        `成功重創大魔王！獲得「${mod.steles[targetIdx].steleTitle}」線索提示，開啟該立碑即可查看。`
       );
     } else {
       setBannerNotice('成功擊中大魔王！剩餘立碑的提示已全數解鎖，快去完成作答！');
     }
-  }, []);
+  }, [mod.steles]);
 
   const handleOpenNearby = useCallback(() => {
     if (!nearbyPrompt || pausedRef.current || finishedRef.current) return;
@@ -226,23 +212,19 @@ export const ProphecyArena3D: React.FC<ProphecyArena3DProps> = ({
   }, [nearbyPrompt]);
 
   const handleTriggerAttack = useCallback(() => {
-    if (pausedRef.current || finishedRef.current) return;
-    if (performance.now() < attackCooldownEndRef.current) return;
-    attackCooldownEndRef.current = performance.now() + 1200;
+    if (pausedRef.current || finishedRef.current || attackCooldown > 0) return;
     attackTriggerRef.current = true;
     setAttackCooldown(1.2);
     soundEngine.playSwordSlash();
-  }, []);
+  }, [attackCooldown]);
 
-  const isCoolingDown = attackCooldown > 0;
   useEffect(() => {
-    if (!isCoolingDown) return;
+    if (attackCooldown <= 0) return;
     const t = window.setInterval(() => {
-      const remaining = Math.max(0, (attackCooldownEndRef.current - performance.now()) / 1000);
-      setAttackCooldown(remaining <= 0.05 ? 0 : Number(remaining.toFixed(1)));
-    }, 150);
+      setAttackCooldown((prev) => Math.max(0, Number((prev - 0.2).toFixed(1))));
+    }, 200);
     return () => window.clearInterval(t);
-  }, [isCoolingDown]);
+  }, [attackCooldown]);
 
   const handleAnswerStele = useCallback(
     (optionIndex: number) => {
@@ -267,11 +249,10 @@ export const ProphecyArena3D: React.FC<ProphecyArena3DProps> = ({
           finishedRef.current = true;
           victoryAnimRef.current = true;
           setBannerNotice('五座命運立碑全數共鳴！大魔王正在崩解！');
-          const tVictory = window.setTimeout(() => {
+          window.setTimeout(() => {
             setActiveSteleIndex(null);
             callbacksRef.current.onBattleVictory(hpRef.current);
           }, 1250);
-          uiTimersRef.current.push(tVictory);
         } else {
           setBannerNotice(`已淨化 ${totalSolved}/5 座命運立碑！按 E 關閉視窗並前往下一座立碑。`);
         }
@@ -293,13 +274,13 @@ export const ProphecyArena3D: React.FC<ProphecyArena3DProps> = ({
 
     const isSoftwareGl = detectSoftwareWebGL();
     const scene = new THREE.Scene();
-    const fogHex = sdg === 'SDG15' ? '#ece4cf' : sdg === 'SDG14' ? '#d8d2cb' : '#e6cfb6';
+    const fogHex = sdg === 'SDG14' ? '#7b928e' : '#947e61';
     scene.background = new THREE.Color(fogHex);
-    scene.fog = new THREE.FogExp2(fogHex, 0.0046);
+    scene.fog = new THREE.FogExp2(fogHex, 0.0115);
 
     const width = container.clientWidth || window.innerWidth;
     const height = container.clientHeight || window.innerHeight;
-    const camera = new THREE.PerspectiveCamera(54, width / height, 0.1, 240);
+    const camera = new THREE.PerspectiveCamera(54, width / height, 0.1, 220);
     camera.position.set(0, 8.6, 22.5);
 
     const renderer = new THREE.WebGLRenderer({
@@ -309,23 +290,23 @@ export const ProphecyArena3D: React.FC<ProphecyArena3DProps> = ({
     renderer.setSize(width, height);
     renderer.outputColorSpace = THREE.SRGBColorSpace;
     renderer.toneMapping = THREE.ACESFilmicToneMapping;
-    renderer.toneMappingExposure = 0.98;
-    renderer.setPixelRatio(isSoftwareGl ? 1 : Math.min(window.devicePixelRatio, 1.75));
+    renderer.toneMappingExposure = 0.78;
+    renderer.setPixelRatio(isSoftwareGl ? 1 : Math.min(window.devicePixelRatio, 2));
     renderer.shadowMap.enabled = !isSoftwareGl;
     renderer.shadowMap.type = THREE.PCFShadowMap;
     container.appendChild(renderer.domElement);
 
-    // Subtle Bloom + Soft Vignette preserving crisp surrealist desert daylight
+    // Subtle Bloom + Painterly Vignette matching concept painting on hardware GPUs
     let composer: EffectComposer | null = null;
     let bloomPass: UnrealBloomPass | null = null;
     if (!isSoftwareGl) {
       composer = new EffectComposer(renderer);
       composer.addPass(new RenderPass(scene, camera));
-      bloomPass = new UnrealBloomPass(new THREE.Vector2(width, height), 0.18, 0.32, 0.92);
+      bloomPass = new UnrealBloomPass(new THREE.Vector2(width, height), 0.26, 0.36, 0.95);
       composer.addPass(bloomPass);
       const vignettePass = new ShaderPass(VignetteShader);
-      vignettePass.uniforms['offset'].value = 1.08;
-      vignettePass.uniforms['darkness'].value = 0.92;
+      vignettePass.uniforms['offset'].value = 1.04;
+      vignettePass.uniforms['darkness'].value = 1.18;
       composer.addPass(vignettePass);
       composer.addPass(new OutputPass());
     }
@@ -341,21 +322,17 @@ export const ProphecyArena3D: React.FC<ProphecyArena3DProps> = ({
     renderer.domElement.addEventListener('webglcontextrestored', onContextRestored);
 
     const pmremGenerator = new THREE.PMREMGenerator(renderer);
-    const roomEnv = new RoomEnvironment();
-    const envTex = pmremGenerator.fromScene(roomEnv, 0.04).texture;
-    roomEnv.dispose();
+    const envTex = pmremGenerator.fromScene(new RoomEnvironment(), 0.04).texture;
     scene.environment = envTex;
-    scene.environmentIntensity = 0.36;
+    scene.environmentIntensity = 0.24;
     pmremGenerator.dispose();
 
     const maxAniso = renderer.capabilities.getMaxAnisotropy();
-    const disposableTextures: THREE.Texture[] = [];
 
-    // 1. Luminous Surrealist Sky Dome (matching 4 reference paintings)
+    // 1. Surreal Dusk-Lit Sky Dome (Concept Painting Horizon Gradient)
     const skyTex = createSkyDomeTexture(sdg);
-    disposableTextures.push(skyTex);
     const skyDome = new THREE.Mesh(
-      new THREE.SphereGeometry(132, 32, 20),
+      new THREE.SphereGeometry(118, 32, 20),
       new THREE.MeshBasicMaterial({
         map: skyTex,
         side: THREE.BackSide,
@@ -365,146 +342,663 @@ export const ProphecyArena3D: React.FC<ProphecyArena3DProps> = ({
     );
     scene.add(skyDome);
 
-    // 2. Crisp Sunlit Desert Lighting & Long Diagonal Shadows (matching Images 1-4)
-    const hemiLight = new THREE.HemisphereLight(
-      sdg === 'SDG15' ? '#f0f2e6' : '#a8e2eb',
-      '#b88248',
-      0.66
-    );
+    // 2. Dramatic Chiaroscuro Backlight & Long Forward Shadows (per Concept Painting)
+    const hemiLight = new THREE.HemisphereLight('#6e979e', '#382110', 0.34);
     scene.add(hemiLight);
 
-    const sunLight = new THREE.DirectionalLight('#fff0d1', 2.05);
-    sunLight.position.set(13, 14.5, -21);
+    const sunLight = new THREE.DirectionalLight('#ffca80', 1.55);
+    sunLight.position.set(3.5, 10.5, -25); // Low golden dusk sun directly behind Boss casting long dramatic forward shadows!
     sunLight.castShadow = !isSoftwareGl;
     sunLight.shadow.mapSize.set(2048, 2048);
     sunLight.shadow.camera.near = 2;
-    sunLight.shadow.camera.far = 75;
-    sunLight.shadow.camera.left = -24;
-    sunLight.shadow.camera.right = 24;
-    sunLight.shadow.camera.top = 24;
-    sunLight.shadow.camera.bottom = -24;
-    sunLight.shadow.bias = -0.0004;
+    sunLight.shadow.camera.far = 85;
+    sunLight.shadow.camera.left = -26;
+    sunLight.shadow.camera.right = 26;
+    sunLight.shadow.camera.top = 26;
+    sunLight.shadow.camera.bottom = -26;
+    sunLight.shadow.bias = -0.0005;
     sunLight.shadow.normalBias = 0.02;
     scene.add(sunLight);
 
-    const fillLight = new THREE.DirectionalLight('#d4eaf2', 0.36);
-    fillLight.position.set(-14, 8, 18);
-    scene.add(fillLight);
+    const rimLight = new THREE.DirectionalLight('#598491', 0.22);
+    rimLight.position.set(-14, 7, 16);
+    scene.add(rimLight);
 
-    // 3. Voronoi Cracked Desert Sanctuary Floor + Rolling Horizon Sand Dunes
-    const { map: groundTex, bumpMap: groundBump, roughnessMap: groundRough } =
-      createCrackedDesertTextures(maxAniso, meta.accentHex);
-    disposableTextures.push(groundTex, groundBump, groundRough);
-
-    const groundGeo = new THREE.CircleGeometry(38, 64);
+    // 3. Cracked Desert Sanctuary Floor with Bump Relief
+    const { map: groundTex, bumpMap: groundBump } = createCrackedDesertTextures(
+      maxAniso,
+      meta.accentHex
+    );
+    const groundGeo = new THREE.CircleGeometry(90, 56);
     groundGeo.rotateX(-Math.PI / 2);
     const groundMat = new THREE.MeshStandardMaterial({
       map: groundTex,
       bumpMap: groundBump,
-      bumpScale: 0.11,
-      roughnessMap: groundRough,
-      roughness: 0.9,
-      metalness: 0.03,
+      bumpScale: 0.09,
+      roughness: 0.92,
+      metalness: 0.04,
     });
     const ground = new THREE.Mesh(groundGeo, groundMat);
     ground.receiveShadow = true;
     scene.add(ground);
 
-    const { duneMesh, sandTex } = buildDesertDunes(maxAniso, sdg);
-    disposableTextures.push(sandTex);
-    scene.add(duneMesh);
+    // Warm sunlit ochre central aisle framed by dark shadows (matches concept art)
+    const sanctuaryMat = new THREE.MeshStandardMaterial({
+      color: '#a67543',
+      roughness: 0.88,
+      metalness: 0.04,
+      polygonOffset: true,
+      polygonOffsetFactor: -1,
+      polygonOffsetUnits: -1,
+    });
+    const walkway = new THREE.Mesh(new THREE.PlaneGeometry(7.2, 24), sanctuaryMat);
+    walkway.rotation.x = -Math.PI / 2;
+    walkway.position.set(0, 0.015, 6.2);
+    walkway.receiveShadow = true;
+    scene.add(walkway);
 
-    // 4. Obsidian Black Ritual Circle under Boss (exact position preserved)
-    const circleTex = createMagicCircleTexture(maxAniso, sdg);
-    disposableTextures.push(circleTex);
+    // Weathered Stone Curb Pavers framing the sunlit sanctuary aisle (flush height, zero collision)
+    const paverMat = new THREE.MeshStandardMaterial({
+      color: sdg === 'SDG14' ? '#495457' : '#574633',
+      roughness: 0.9,
+      metalness: 0.05,
+    });
+    for (let row = 0; row < 10; row++) {
+      const pz = -4.8 + row * 2.3;
+      [-3.72, 3.72].forEach((px, sideIdx) => {
+        const paver = new THREE.Mesh(
+          new THREE.BoxGeometry(0.55 + ((row + sideIdx) % 2) * 0.14, 0.06, 1.85),
+          paverMat
+        );
+        paver.position.set(px, 0.03, pz);
+        paver.rotation.y = ((row + sideIdx) % 3 - 1) * 0.035;
+        paver.receiveShadow = true;
+        scene.add(paver);
+      });
+    }
+
+    // Distant Northern Ruin Silhouettes (strictly outside arenaMaxRadius=24 & far north so rear camera + behind-bookshelf hiding remain 100% open)
+    const ruinStoneMat = new THREE.MeshStandardMaterial({
+      color: sdg === 'SDG14' ? '#465457' : '#594734',
+      roughness: 0.92,
+      metalness: 0.04,
+    });
+    for (let i = 0; i < 8; i++) {
+      const t = i / 7;
+      const angle = Math.PI + 0.25 + t * (Math.PI - 0.5);
+      const dist = 28.5 + (i % 3) * 3.5;
+      const rx = Math.cos(angle) * dist;
+      const rz = Math.sin(angle) * dist;
+      const pillarH = 4.2 + (i % 4) * 1.6;
+      const ruinPillar = new THREE.Mesh(
+        new THREE.BoxGeometry(1.35 + (i % 2) * 0.35, pillarH, 1.15),
+        ruinStoneMat
+      );
+      ruinPillar.position.set(rx, pillarH * 0.45, rz);
+      ruinPillar.rotation.y = angle + 0.3;
+      ruinPillar.rotation.z = ((i % 3) - 1) * 0.08;
+      ruinPillar.castShadow = true;
+      ruinPillar.receiveShadow = true;
+      scene.add(ruinPillar);
+    }
+
+    // 4. Obsidian Black & Gold Ritual Circle under Boss + Counter-Rotating Inner Ring + Wax Candles
+    const circleTex = createMagicCircleTexture(maxAniso, meta.accentHex);
     const circleMat = new THREE.MeshStandardMaterial({
       map: circleTex,
       emissive: meta.accentHex,
       emissiveMap: circleTex,
-      emissiveIntensity: 0.16,
+      emissiveIntensity: 0.14,
       transparent: true,
-      roughness: 0.52,
-      metalness: 0.28,
+      roughness: 0.55,
+      metalness: 0.25,
       polygonOffset: true,
       polygonOffsetFactor: -2,
       polygonOffsetUnits: -2,
     });
-    const circleMesh = new THREE.Mesh(new THREE.CircleGeometry(3.6, 44), circleMat);
+    const circleMesh = new THREE.Mesh(new THREE.CircleGeometry(3.6, 40), circleMat);
     circleMesh.rotation.x = -Math.PI / 2;
     circleMesh.position.set(BOSS_POS.x, 0.025, BOSS_POS.z);
     scene.add(circleMesh);
 
-    const contactShadowTex = createContactShadowTexture();
-    disposableTextures.push(contactShadowTex);
+    const circleInnerRing = new THREE.Mesh(
+      new THREE.RingGeometry(2.55, 2.68, 36),
+      new THREE.MeshStandardMaterial({
+        color: '#d4a853',
+        emissive: meta.accentHex,
+        emissiveIntensity: 0.55,
+        transparent: true,
+        opacity: 0.55,
+      })
+    );
+    circleInnerRing.rotation.x = -Math.PI / 2;
+    circleInnerRing.position.set(BOSS_POS.x, 0.032, BOSS_POS.z);
+    scene.add(circleInnerRing);
 
-    // 5. High-Detail Sculpted Theme Boss (exact BOSS_POS preserved)
+    const candleBodyMat = new THREE.MeshStandardMaterial({ color: '#d8ccb4', roughness: 0.65 });
+    const candleFlameMat = new THREE.MeshStandardMaterial({
+      color: '#ffe299',
+      emissive: '#ff961a',
+      emissiveIntensity: 2.4,
+    });
+    const flameMeshes: THREE.Mesh[] = [];
+    for (let c = 0; c < 6; c++) {
+      const ca = (c / 6) * Math.PI * 2 + 0.3;
+      const cx = BOSS_POS.x + Math.cos(ca) * 3.72;
+      const cz = BOSS_POS.z + Math.sin(ca) * 3.72;
+      const candle = new THREE.Mesh(new THREE.CylinderGeometry(0.11, 0.14, 0.34 + (c % 2) * 0.12, 8), candleBodyMat);
+      candle.position.set(cx, 0.17, cz);
+      const flame = new THREE.Mesh(new THREE.SphereGeometry(0.065, 6, 6), candleFlameMat);
+      flame.scale.set(0.75, 1.55, 0.75);
+      flame.position.set(cx, 0.42 + (c % 2) * 0.12, cz);
+      scene.add(candle, flame);
+      flameMeshes.push(flame);
+    }
+
+    const contactShadowTex = createContactShadowTexture();
+
+    // 5. Articulated Theme Boss
     const bossBuild = buildThemeBoss(sdg, contactShadowTex);
     const bossGroup = bossBuild.bossGroup;
     const bossAuraRing = bossBuild.auraRing;
     scene.add(bossGroup);
 
-    // 6. Five Detailed Arch-Topped Rune Steles (exact STELE_COORDS preserved)
-    const steleGroups = buildThemeSteles(scene, sdg, maxAniso, contactShadowTex, disposableTextures);
+    // 6. Five Carved Rune Steles with Desert Root Bases & Luminous Runes
+    const steleGroups: {
+      group: THREE.Group;
+      crystal: THREE.Mesh;
+      halo: THREE.Mesh;
+      ring: THREE.Mesh;
+      crystalMat: THREE.MeshStandardMaterial;
+      ringMat: THREE.MeshStandardMaterial;
+    }[] = [];
+    const disposableTextures: THREE.Texture[] = [skyTex, groundBump, contactShadowTex];
 
-    // 7. Two Detailed Ancient Bookshelves (exact BOOKSHELF_COORDS preserved)
-    buildThemeBookshelves(scene, sdg, contactShadowTex);
+    const stoneMat = new THREE.MeshStandardMaterial({
+      color: sdg === 'SDG14' ? '#515e61' : sdg === 'SDG15' ? '#595343' : '#635440',
+      roughness: 0.9,
+      metalness: 0.05,
+    });
+    const dripSandMat = new THREE.MeshStandardMaterial({
+      color: '#997b54',
+      roughness: 0.78,
+      metalness: 0.04,
+    });
+    const coralDecorMat = new THREE.MeshStandardMaterial({ color: '#c45a52', roughness: 0.65 });
+    const kelpDecorMat = new THREE.MeshStandardMaterial({ color: '#21544d', roughness: 0.82 });
+    const vineDecorMat = new THREE.MeshStandardMaterial({ color: '#33632e', roughness: 0.85 });
 
-    // 8. Surreal Suspended Dalí-esque Sky Relics on Thin Threads
-    const floatingProps = buildFloatingSkyRelics(scene, sdg);
+    STELE_COORDS.forEach(([sx, sz], idx) => {
+      const g = new THREE.Group();
+      g.position.set(sx, 0, sz);
+      g.lookAt(0, 0, 12);
 
-    // 8b. Theme Ground Accents (SDG14 salt crystals / SDG7 buried relic)
-    buildArenaExtraProps(scene, sdg);
+      // Contact shadow
+      const stShadow = new THREE.Mesh(
+        new THREE.PlaneGeometry(3.6, 3.2),
+        new THREE.MeshBasicMaterial({
+          map: contactShadowTex,
+          transparent: true,
+          depthWrite: false,
+          opacity: 0.65,
+        })
+      );
+      stShadow.rotation.x = -Math.PI / 2;
+      stShadow.position.y = 0.02;
+      g.add(stShadow);
 
-    // 9. GPU-Animated Sunlit Desert Dust Motes (zero per-frame CPU buffer uploads!)
+      // Stepped plinth + melted root tendrils gripping the sand (matching concept art)
+      const plinth = new THREE.Mesh(new THREE.BoxGeometry(2.25, 0.5, 1.35), stoneMat);
+      plinth.position.y = 0.25;
+      plinth.castShadow = true;
+      plinth.receiveShadow = true;
+      g.add(plinth);
+
+      for (let r = 0; r < 4; r++) {
+        const rx = (r - 1.5) * 0.48;
+        const root = new THREE.Mesh(new THREE.ConeGeometry(0.24, 1.05, 6), dripSandMat);
+        root.position.set(rx, 0.45, r % 2 === 0 ? 0.55 : -0.55);
+        root.rotation.x = r % 2 === 0 ? 0.35 : -0.35;
+        g.add(root);
+      }
+
+      const { map: slabMap, emissiveMap: slabEmissive } = createRuneSlabTextures(idx, maxAniso);
+      disposableTextures.push(slabMap, slabEmissive);
+      const slabMat = new THREE.MeshStandardMaterial({
+        map: slabMap,
+        emissive: '#c49849',
+        emissiveMap: slabEmissive,
+        emissiveIntensity: 0.16,
+        roughness: 0.88,
+        metalness: 0.06,
+      });
+      const slab = new THREE.Mesh(new THREE.BoxGeometry(1.55, 3.5, 0.68), slabMat);
+      slab.position.y = 2.22;
+      slab.castShadow = true;
+      slab.receiveShadow = true;
+      g.add(slab);
+
+      // Chiseled dark stone side buttress trims & corner plinth candle
+      [-0.82, 0.82].forEach((tx) => {
+        const trim = new THREE.Mesh(new THREE.BoxGeometry(0.14, 3.2, 0.42), stoneMat);
+        trim.position.set(tx, 2.08, 0);
+        trim.castShadow = true;
+        g.add(trim);
+      });
+      const stCandle = new THREE.Mesh(new THREE.CylinderGeometry(0.09, 0.12, 0.28, 7), candleBodyMat);
+      stCandle.position.set(0.88, 0.62, 0.44);
+      const stFlame = new THREE.Mesh(new THREE.SphereGeometry(0.055, 6, 6), candleFlameMat);
+      stFlame.scale.set(0.75, 1.5, 0.75);
+      stFlame.position.set(0.88, 0.82, 0.44);
+      g.add(stCandle, stFlame);
+      flameMeshes.push(stFlame);
+
+      const cap = new THREE.Mesh(new THREE.ConeGeometry(1.02, 0.85, 4), stoneMat);
+      cap.position.y = 4.38;
+      cap.rotation.y = Math.PI / 4;
+      cap.castShadow = true;
+      g.add(cap);
+
+      if (sdg === 'SDG14') {
+        const coral = new THREE.Mesh(new THREE.ConeGeometry(0.22, 0.75, 5), coralDecorMat);
+        coral.position.set(0.68, 0.85, 0.46);
+        coral.rotation.z = -0.35;
+        const kelp = new THREE.Mesh(new THREE.BoxGeometry(0.24, 1.45, 0.14), kelpDecorMat);
+        kelp.position.set(-0.74, 1.38, 0.36);
+        g.add(coral, kelp);
+      } else if (sdg === 'SDG15') {
+        const vine = new THREE.Mesh(
+          new THREE.TorusGeometry(0.85, 0.08, 6, 16, Math.PI * 1.1),
+          vineDecorMat
+        );
+        vine.position.set(0, 2.35, 0.25);
+        vine.rotation.z = 0.5;
+        const mossPatch = new THREE.Mesh(new THREE.SphereGeometry(0.34, 8, 8), vineDecorMat);
+        mossPatch.scale.set(1.4, 0.5, 1);
+        mossPatch.position.set(-0.6, 0.6, 0.5);
+        g.add(vine, mossPatch);
+      }
+
+      const crystalMat = new THREE.MeshStandardMaterial({
+        color: '#d4b068',
+        emissive: '#a87c32',
+        emissiveIntensity: 0.95,
+        roughness: 0.2,
+        metalness: 0.45,
+      });
+      const crystal = new THREE.Mesh(new THREE.OctahedronGeometry(0.34), crystalMat);
+      crystal.position.y = 5.15;
+      g.add(crystal);
+
+      const halo = new THREE.Mesh(new THREE.TorusGeometry(0.55, 0.035, 6, 20), crystalMat);
+      halo.position.y = 5.15;
+      g.add(halo);
+
+      const ringMat = new THREE.MeshStandardMaterial({
+        color: '#cfa655',
+        emissive: '#9e762d',
+        emissiveIntensity: 0.55,
+        transparent: true,
+        opacity: 0.42,
+      });
+      const ring = new THREE.Mesh(new THREE.RingGeometry(1.58, 1.84, 32), ringMat);
+      ring.rotation.x = -Math.PI / 2;
+      ring.position.y = 0.04;
+      g.add(ring);
+
+      scene.add(g);
+      steleGroups.push({ group: g, crystal, halo, ring, crystalMat, ringMat });
+    });
+
+    // 7. Two Ancient Bookshelves (Deep Dark Espresso Wood + Melted Wax Drips + Antique Tomes)
+    const woodMat = new THREE.MeshStandardMaterial({
+      color: sdg === 'SDG14' ? '#1d2d33' : '#2d1c12',
+      roughness: 0.84,
+      metalness: 0.06,
+    });
+    const waxMat = new THREE.MeshStandardMaterial({
+      color: '#bfb196',
+      roughness: 0.56,
+      metalness: 0.04,
+    });
+    const lanternGlowMat = new THREE.MeshStandardMaterial({
+      color: '#ffd285',
+      emissive: '#d48019',
+      emissiveIntensity: 1.2,
+      roughness: 0.25,
+    });
+    const bookColors = ['#69241e', '#1f4452', '#374f2a', '#785b24', '#452b52', '#7a3f1f'];
+
+    BOOKSHELF_COORDS.forEach(([bx, bz, rotY]) => {
+      const shelf = new THREE.Group();
+      shelf.position.set(bx, 0, bz);
+      shelf.rotation.y = rotY;
+
+      const shelfShadow = new THREE.Mesh(
+        new THREE.PlaneGeometry(5.6, 3.6),
+        new THREE.MeshBasicMaterial({
+          map: contactShadowTex,
+          transparent: true,
+          depthWrite: false,
+          opacity: 0.6,
+        })
+      );
+      shelfShadow.rotation.x = -Math.PI / 2;
+      shelfShadow.position.y = 0.02;
+      shelf.add(shelfShadow);
+
+      const backBoard = new THREE.Mesh(new THREE.BoxGeometry(3.85, 4.9, 0.26), woodMat);
+      backBoard.position.set(0, 2.45, -0.45);
+      backBoard.castShadow = true;
+      shelf.add(backBoard);
+
+      const cornice = new THREE.Mesh(new THREE.BoxGeometry(4.2, 0.34, 1.32), woodMat);
+      cornice.position.set(0, 5.02, 0.02);
+      cornice.castShadow = true;
+      shelf.add(cornice);
+
+      const sideL = new THREE.Mesh(new THREE.BoxGeometry(0.3, 4.9, 1.15), woodMat);
+      sideL.position.set(-1.78, 2.45, 0);
+      sideL.castShadow = true;
+      const sideR = sideL.clone();
+      sideR.position.x = 1.78;
+      shelf.add(sideL, sideR);
+
+      for (let tier = 0; tier < 4; tier++) {
+        const plank = new THREE.Mesh(new THREE.BoxGeometry(3.62, 0.16, 1.08), woodMat);
+        plank.position.set(0, 0.4 + tier * 1.25, 0);
+        shelf.add(plank);
+
+        for (let b = 0; b < 7; b++) {
+          const bColor = bookColors[(tier * 2 + b) % bookColors.length];
+          const book = new THREE.Mesh(
+            new THREE.BoxGeometry(0.32, 0.72 + ((b + tier) % 3) * 0.11, 0.66),
+            new THREE.MeshStandardMaterial({ color: bColor, roughness: 0.68 })
+          );
+          book.position.set(-1.32 + b * 0.43, 0.85 + tier * 1.25, 0.06);
+          if ((b + tier) % 5 === 0) book.rotation.z = 0.14;
+          shelf.add(book);
+        }
+      }
+
+      // Surreal dripping wax / melted sand cascades spilling down shelves (from 命運預言畫面風格示意圖.jpeg!)
+      const dripLocations: [number, number, number, number][] = [
+        [-1.55, 4.75, 0.56, 1.25],
+        [1.48, 3.55, 0.56, 1.45],
+        [-0.45, 2.75, 0.54, 0.95],
+        [1.72, 1.9, 0.52, 1.1],
+      ];
+      dripLocations.forEach(([dx, dy, dz, len]) => {
+        const drip = new THREE.Mesh(new THREE.CylinderGeometry(0.11, 0.04, len, 7), waxMat);
+        drip.position.set(dx, dy - len * 0.5, dz);
+        shelf.add(drip);
+      });
+
+      // Warm brass-framed lantern + stacked parchment scrolls on top cornice
+      const lanternCap = new THREE.Mesh(new THREE.ConeGeometry(0.24, 0.16, 6), woodMat);
+      lanternCap.position.set(1.55, 5.6, 0.32);
+      const lantern = new THREE.Mesh(new THREE.CylinderGeometry(0.16, 0.2, 0.38, 8), lanternGlowMat);
+      lantern.position.set(1.55, 5.36, 0.32);
+      const scrollRoll = new THREE.Mesh(new THREE.CylinderGeometry(0.09, 0.09, 0.72, 8), waxMat);
+      scrollRoll.rotation.z = Math.PI / 2;
+      scrollRoll.rotation.y = 0.35;
+      scrollRoll.position.set(0.45, 5.26, 0.22);
+      const shelfCandle = new THREE.Mesh(new THREE.CylinderGeometry(0.09, 0.12, 0.32, 7), candleBodyMat);
+      shelfCandle.position.set(-1.35, 5.32, 0.38);
+      const shelfFlame = new THREE.Mesh(new THREE.SphereGeometry(0.06, 6, 6), candleFlameMat);
+      shelfFlame.scale.set(0.75, 1.55, 0.75);
+      shelfFlame.position.set(-1.35, 5.56, 0.38);
+      shelf.add(lanternCap, lantern, scrollRoll, shelfCandle, shelfFlame);
+      flameMeshes.push(shelfFlame);
+
+      if (sdg === 'SDG14') {
+        const topCoral = new THREE.Mesh(new THREE.ConeGeometry(0.28, 0.95, 5), coralDecorMat);
+        topCoral.position.set(-1.05, 5.55, 0);
+        const topKelp = new THREE.Mesh(new THREE.BoxGeometry(0.32, 1.5, 0.15), kelpDecorMat);
+        topKelp.position.set(-1.45, 4.4, 0.45);
+        shelf.add(topCoral, topKelp);
+      } else if (sdg === 'SDG15') {
+        const topMoss = new THREE.Mesh(new THREE.SphereGeometry(0.55, 8, 8), vineDecorMat);
+        topMoss.scale.set(2.2, 0.45, 1.2);
+        topMoss.position.set(-0.35, 5.25, 0.1);
+        const hangVine = new THREE.Mesh(new THREE.CylinderGeometry(0.06, 0.04, 1.8, 6), vineDecorMat);
+        hangVine.position.set(-1.55, 3.8, 0.52);
+        shelf.add(topMoss, hangVine);
+      }
+
+      const bookGlowRing = new THREE.Mesh(
+        new THREE.RingGeometry(2.3, 2.54, 32),
+        new THREE.MeshStandardMaterial({
+          color: '#c49645',
+          emissive: '#946c26',
+          emissiveIntensity: 0.34,
+          transparent: true,
+          opacity: 0.32,
+        })
+      );
+      bookGlowRing.rotation.x = -Math.PI / 2;
+      bookGlowRing.position.y = 0.04;
+      shelf.add(bookGlowRing);
+
+      scene.add(shelf);
+    });
+
+    // 8. Surreal Floating Sky Relics Suspended on Thin Sky Threads (matching Concept Art!)
+    const floatingProps: { mesh: THREE.Object3D; baseY: number; speed: number; phase: number }[] = [];
+    const propWoodMat = new THREE.MeshStandardMaterial({ color: '#4d321c', roughness: 0.78 });
+    const propBrassMat = new THREE.MeshStandardMaterial({
+      color: '#b88f42',
+      roughness: 0.32,
+      metalness: 0.85,
+    });
+    const propGlassMat = new THREE.MeshStandardMaterial({
+      color: '#8cc4cf',
+      transparent: true,
+      opacity: 0.52,
+      roughness: 0.16,
+    });
+    const propBoneMat = new THREE.MeshStandardMaterial({ color: '#cfc4ad', roughness: 0.65 });
+    const propRedMat = new THREE.MeshStandardMaterial({
+      color: '#a82c20',
+      emissive: '#70130a',
+      emissiveIntensity: 0.35,
+    });
+    const stringMat = new THREE.MeshBasicMaterial({
+      color: '#2b241c',
+      transparent: true,
+      opacity: 0.58,
+    });
+    const clothBannerMat = new THREE.MeshStandardMaterial({
+      color: '#7d4a2b',
+      roughness: 0.9,
+      side: THREE.DoubleSide,
+    });
+
+    for (let i = 0; i < 10; i++) {
+      const itemGroup = new THREE.Group();
+      const angle = -2.45 + (i / 9) * 1.75;
+      const radius = 13.5 + (i % 3) * 4.2;
+      const baseY = 9.2 + (i % 4) * 1.5;
+      itemGroup.position.set(
+        Math.cos(angle) * radius * 0.94,
+        baseY,
+        Math.sin(angle) * radius * 0.65 - 6
+      );
+
+      // Thin vertical suspension cord stretching high into the sky!
+      const thread = new THREE.Mesh(new THREE.CylinderGeometry(0.014, 0.014, 24, 4), stringMat);
+      thread.position.y = 12.2;
+      itemGroup.add(thread);
+
+      if (i === 0 || i === 9) {
+        // Tattered hanging desert banner (directly from top-left of concept art!)
+        const rod = new THREE.Mesh(new THREE.CylinderGeometry(0.04, 0.04, 1.9, 6), propWoodMat);
+        rod.rotation.z = Math.PI / 2;
+        rod.position.y = 0.8;
+        const cloth = new THREE.Mesh(new THREE.PlaneGeometry(1.5, 2.1, 4, 4), clothBannerMat);
+        cloth.position.y = -0.25;
+        itemGroup.add(rod, cloth);
+      } else if (sdg === 'SDG7') {
+        if (i % 3 === 0) {
+          const rim = new THREE.Mesh(new THREE.CylinderGeometry(0.92, 0.84, 0.24, 16), propBrassMat);
+          rim.rotation.x = Math.PI / 2;
+          const face = new THREE.Mesh(new THREE.CircleGeometry(0.74, 16), propBoneMat);
+          face.position.z = 0.13;
+          const needle = new THREE.Mesh(new THREE.BoxGeometry(0.08, 0.65, 0.04), propRedMat);
+          needle.position.set(0.1, 0.1, 0.16);
+          needle.rotation.z = -0.6;
+          itemGroup.add(rim, face, needle);
+        } else if (i % 3 === 1) {
+          const bulb = new THREE.Mesh(new THREE.SphereGeometry(0.58, 12, 12), propGlassMat);
+          const cap = new THREE.Mesh(new THREE.CylinderGeometry(0.24, 0.28, 0.38, 10), propBrassMat);
+          cap.position.y = 0.62;
+          itemGroup.add(bulb, cap);
+        } else {
+          const box = new THREE.Mesh(new THREE.BoxGeometry(1.55, 1.05, 1.05), propWoodMat);
+          const ajarDrawer = new THREE.Mesh(new THREE.BoxGeometry(1.25, 0.36, 0.85), propWoodMat);
+          ajarDrawer.position.set(0, -0.15, 0.45);
+          const knob = new THREE.Mesh(new THREE.SphereGeometry(0.11, 8, 8), propBrassMat);
+          knob.position.set(0, -0.15, 0.92);
+          itemGroup.add(box, ajarDrawer, knob);
+        }
+      } else if (sdg === 'SDG13') {
+        if (i % 3 === 0) {
+          const board = new THREE.Mesh(new THREE.BoxGeometry(0.42, 1.9, 0.12), propBoneMat);
+          const tube = new THREE.Mesh(new THREE.CylinderGeometry(0.08, 0.08, 1.5, 8), propRedMat);
+          tube.position.z = 0.09;
+          const bulb = new THREE.Mesh(new THREE.SphereGeometry(0.22, 10, 10), propRedMat);
+          bulb.position.set(0, -0.78, 0.1);
+          itemGroup.add(board, tube, bulb);
+        } else if (i % 3 === 1) {
+          const rim = new THREE.Mesh(new THREE.CylinderGeometry(0.88, 0.88, 0.24, 16), propBrassMat);
+          rim.rotation.x = Math.PI / 2;
+          const dial = new THREE.Mesh(new THREE.CircleGeometry(0.72, 16), propBoneMat);
+          dial.position.z = 0.13;
+          itemGroup.add(rim, dial);
+        } else {
+          const rim = new THREE.Mesh(new THREE.CylinderGeometry(0.95, 0.82, 0.2, 16), propBrassMat);
+          rim.rotation.x = Math.PI / 2;
+          rim.scale.set(0.85, 1.32, 1);
+          const face = new THREE.Mesh(new THREE.CircleGeometry(0.76, 16), propBoneMat);
+          face.position.z = 0.11;
+          face.scale.set(0.85, 1.32, 1);
+          itemGroup.add(rim, face);
+        }
+      } else if (sdg === 'SDG14') {
+        if (i % 3 === 0) {
+          const body = new THREE.Mesh(new THREE.CylinderGeometry(0.4, 0.4, 1.3, 12), propGlassMat);
+          const neck = new THREE.Mesh(new THREE.CylinderGeometry(0.16, 0.24, 0.42, 10), propGlassMat);
+          neck.position.y = 0.84;
+          const scroll = new THREE.Mesh(new THREE.CylinderGeometry(0.12, 0.12, 0.85, 8), propBoneMat);
+          scroll.rotation.z = 0.25;
+          itemGroup.add(body, neck, scroll);
+        } else if (i % 3 === 1) {
+          const spine = new THREE.Mesh(new THREE.CylinderGeometry(0.07, 0.07, 1.85, 8), propBoneMat);
+          spine.rotation.z = Math.PI / 2;
+          itemGroup.add(spine);
+          for (let r = -2; r <= 2; r++) {
+            const rib = new THREE.Mesh(
+              new THREE.TorusGeometry(0.28 - Math.abs(r) * 0.04, 0.04, 6, 10, Math.PI),
+              propBoneMat
+            );
+            rib.position.x = r * 0.25;
+            rib.rotation.y = Math.PI / 2;
+            itemGroup.add(rib);
+          }
+          const skull = new THREE.Mesh(new THREE.ConeGeometry(0.28, 0.48, 6), propBoneMat);
+          skull.rotation.z = -Math.PI / 2;
+          skull.position.x = 1.05;
+          itemGroup.add(skull);
+        } else {
+          const rim = new THREE.Mesh(new THREE.CylinderGeometry(0.9, 0.82, 0.2, 16), propBrassMat);
+          rim.rotation.x = Math.PI / 2;
+          const face = new THREE.Mesh(new THREE.CircleGeometry(0.75, 16), propBoneMat);
+          face.position.z = 0.11;
+          itemGroup.add(rim, face);
+        }
+      } else {
+        if (i % 3 === 0) {
+          const topPlate = new THREE.Mesh(new THREE.CylinderGeometry(0.58, 0.58, 0.12, 12), propWoodMat);
+          topPlate.position.y = 0.72;
+          const botPlate = topPlate.clone();
+          botPlate.position.y = -0.72;
+          const glassTop = new THREE.Mesh(new THREE.ConeGeometry(0.45, 0.7, 10), propGlassMat);
+          glassTop.rotation.x = Math.PI;
+          glassTop.position.y = 0.35;
+          const glassBot = new THREE.Mesh(new THREE.ConeGeometry(0.45, 0.7, 10), propGlassMat);
+          glassBot.position.y = -0.35;
+          itemGroup.add(topPlate, botPlate, glassTop, glassBot);
+        } else if (i % 3 === 1) {
+          const box = new THREE.Mesh(new THREE.BoxGeometry(1.5, 1.05, 1.05), propWoodMat);
+          const moss = new THREE.Mesh(new THREE.SphereGeometry(0.48, 8, 8), vineDecorMat);
+          moss.scale.set(1.5, 0.45, 1.1);
+          moss.position.y = 0.55;
+          itemGroup.add(box, moss);
+        } else {
+          const mainBranch = new THREE.Mesh(new THREE.CylinderGeometry(0.11, 0.16, 2.0, 8), propWoodMat);
+          mainBranch.rotation.z = Math.PI / 3;
+          const twig = new THREE.Mesh(new THREE.CylinderGeometry(0.06, 0.09, 0.95, 6), propWoodMat);
+          twig.position.set(0.25, 0.35, 0);
+          twig.rotation.z = -0.35;
+          itemGroup.add(mainBranch, twig);
+        }
+      }
+
+      scene.add(itemGroup);
+      floatingProps.push({
+        mesh: itemGroup,
+        baseY,
+        speed: 0.75 + (i % 3) * 0.25,
+        phase: i * 1.15,
+      });
+    }
+
+    // 9. Ambient Sunlit Desert Dust Motes (Points)
     const moteCount = 120;
     const motePositions = new Float32Array(moteCount * 3);
-    const moteSeeds = new Float32Array(moteCount);
     for (let i = 0; i < moteCount; i++) {
-      motePositions[i * 3] = (Math.random() - 0.5) * 46;
+      motePositions[i * 3] = (Math.random() - 0.5) * 48;
       motePositions[i * 3 + 1] = 0.5 + Math.random() * 11;
-      motePositions[i * 3 + 2] = (Math.random() - 0.5) * 46;
-      moteSeeds[i] = Math.random() * 10;
+      motePositions[i * 3 + 2] = (Math.random() - 0.5) * 48;
     }
     const moteGeo = new THREE.BufferGeometry();
     moteGeo.setAttribute('position', new THREE.BufferAttribute(motePositions, 3));
-    moteGeo.setAttribute('aSeed', new THREE.BufferAttribute(moteSeeds, 1));
-    const moteMat = new THREE.ShaderMaterial({
-      uniforms: {
-        uTime: { value: 0 },
-        uColor: { value: new THREE.Color('#f7dfa8') },
-      },
-      vertexShader: `
-        attribute float aSeed;
-        uniform float uTime;
-        void main() {
-          vec3 p = position;
-          p.y = 0.5 + mod(p.y - 0.5 + uTime * 0.32, 11.0);
-          p.x += sin(uTime * 0.6 + aSeed) * 0.25;
-          vec4 mvPosition = modelViewMatrix * vec4(p, 1.0);
-          gl_PointSize = clamp(24.0 / -mvPosition.z, 1.5, 4.5);
-          gl_Position = projectionMatrix * mvPosition;
-        }
-      `,
-      fragmentShader: `
-        uniform vec3 uColor;
-        void main() {
-          float d = length(gl_PointCoord - vec2(0.5));
-          if (d > 0.5) discard;
-          gl_FragColor = vec4(uColor, (1.0 - d * 2.0) * 0.45);
-        }
-      `,
+    const moteMat = new THREE.PointsMaterial({
+      color: '#ecd098',
+      size: 0.11,
       transparent: true,
+      opacity: 0.45,
       depthWrite: false,
     });
     const motes = new THREE.Points(moteGeo, moteMat);
     scene.add(motes);
+
+    // Secondary Theme-Colored Glowing Embers / Sea Bubbles / Forest Fireflies
+    const themeSparkCount = 48;
+    const themeSparkPos = new Float32Array(themeSparkCount * 3);
+    for (let i = 0; i < themeSparkCount; i++) {
+      themeSparkPos[i * 3] = (Math.random() - 0.5) * 34;
+      themeSparkPos[i * 3 + 1] = 0.6 + Math.random() * 8.5;
+      themeSparkPos[i * 3 + 2] = (Math.random() - 0.5) * 34 - 2;
+    }
+    const themeSparkGeo = new THREE.BufferGeometry();
+    themeSparkGeo.setAttribute('position', new THREE.BufferAttribute(themeSparkPos, 3));
+    const themeSparkMat = new THREE.PointsMaterial({
+      color: meta.accentHex,
+      size: 0.18,
+      transparent: true,
+      opacity: 0.65,
+      depthWrite: false,
+    });
+    const themeSparks = new THREE.Points(themeSparkGeo, themeSparkMat);
+    scene.add(themeSparks);
 
     // 10. Articulated Dynamic Player Guardian
     const playerRig = buildPlayerGuardian(contactShadowTex);
     const playerGroup = playerRig.playerGroup;
     scene.add(playerGroup);
 
-    // Golden slash shockwave
+    // Dual-layer golden slash shockwave for high-impact attacks
     const slashWave = new THREE.Mesh(
       new THREE.TorusGeometry(2.05, 0.11, 8, 28, Math.PI * 0.95),
       new THREE.MeshStandardMaterial({
@@ -518,82 +1012,63 @@ export const ProphecyArena3D: React.FC<ProphecyArena3DProps> = ({
     slashWave.rotation.x = Math.PI / 2;
     scene.add(slashWave);
 
-    // Pre-allocated Object Pools (zero runtime allocations or GC churn during combat!)
+    // Footstep dust puffs pool (zero-alloc reuse)
     interface DustPuff {
       mesh: THREE.Mesh;
       mat: THREE.MeshBasicMaterial;
       life: number;
-      active: boolean;
     }
+    const dustPuffs: DustPuff[] = [];
     const dustGeo = new THREE.SphereGeometry(0.24, 6, 6);
-    const dustPool: DustPuff[] = Array.from({ length: 18 }, () => {
-      const mat = new THREE.MeshBasicMaterial({
-        color: '#e6c896',
-        transparent: true,
-        opacity: 0,
-        depthWrite: false,
-      });
-      const mesh = new THREE.Mesh(dustGeo, mat);
-      mesh.visible = false;
-      scene.add(mesh);
-      return { mesh, mat, life: 0, active: false };
-    });
     let stepDustCooldown = 0;
 
     interface Projectile {
       mesh: THREE.Mesh;
       vel: THREE.Vector3;
       life: number;
-      active: boolean;
     }
+    interface ImpactBurst {
+      mesh: THREE.Mesh;
+      mat: THREE.MeshStandardMaterial;
+      life: number;
+    }
+    const projectiles: Projectile[] = [];
+    const impactBursts: ImpactBurst[] = [];
     const projGeo = new THREE.SphereGeometry(0.42, 10, 10);
     const projMat = new THREE.MeshStandardMaterial({
       color: bossBuild.projectileColor,
       emissive: bossBuild.projectileEmissive,
       emissiveIntensity: 2.3,
     });
-    const projectilePool: Projectile[] = Array.from({ length: 18 }, () => {
-      const mesh = new THREE.Mesh(projGeo, projMat);
-      mesh.visible = false;
-      scene.add(mesh);
-      return { mesh, vel: new THREE.Vector3(), life: 0, active: false };
-    });
-
-    interface ImpactBurst {
-      mesh: THREE.Mesh;
-      mat: THREE.MeshStandardMaterial;
-      life: number;
-      baseScale: number;
-      active: boolean;
-    }
     const burstGeo = new THREE.SphereGeometry(0.6, 10, 10);
-    const impactPool: ImpactBurst[] = Array.from({ length: 12 }, () => {
+
+    const spawnObstacleImpact = (x: number, y: number, z: number) => {
       const mat = new THREE.MeshStandardMaterial({
         color: '#ffe29a',
         emissive: '#f2b844',
         emissiveIntensity: 1.8,
         transparent: true,
-        opacity: 0,
+        opacity: 0.85,
       });
       const mesh = new THREE.Mesh(burstGeo, mat);
-      mesh.visible = false;
+      mesh.position.set(x, y, z);
       scene.add(mesh);
-      return { mesh, mat, life: 0, baseScale: 1, active: false };
-    });
+      impactBursts.push({ mesh, mat, life: 0.32 });
+    };
 
-    const spawnBurst = (x: number, y: number, z: number, isParry: boolean) => {
-      const slot = impactPool.find((b) => !b.active);
-      if (!slot) return;
-      slot.active = true;
-      slot.life = 0.32;
-      slot.baseScale = isParry ? 1.35 : 1.0;
-      slot.mesh.position.set(x, y, z);
-      slot.mesh.scale.setScalar(slot.baseScale);
-      slot.mesh.visible = true;
-      slot.mat.color.set(isParry ? '#fff6cc' : '#ffe29a');
-      slot.mat.emissive.set(isParry ? '#ffd24d' : '#f2b844');
-      slot.mat.emissiveIntensity = isParry ? 2.8 : 1.8;
-      slot.mat.opacity = isParry ? 0.95 : 0.85;
+    const spawnParryBurst = (x: number, y: number, z: number) => {
+      const mat = new THREE.MeshStandardMaterial({
+        color: '#fff6cc',
+        emissive: '#ffd24d',
+        emissiveIntensity: 2.8,
+        transparent: true,
+        opacity: 0.95,
+      });
+      const mesh = new THREE.Mesh(burstGeo, mat);
+      mesh.position.set(x, y, z);
+      mesh.scale.setScalar(1.35);
+      scene.add(mesh);
+      impactBursts.push({ mesh, mat, life: 0.32 });
     };
 
     const warnRingMat = new THREE.MeshStandardMaterial({
@@ -652,17 +1127,16 @@ export const ProphecyArena3D: React.FC<ProphecyArena3DProps> = ({
 
     const deflectProjectilesInRadius = (reach: number): number => {
       let deflected = 0;
-      for (let i = 0; i < projectilePool.length; i++) {
-        const p = projectilePool[i];
-        if (!p.active) continue;
+      for (let i = projectiles.length - 1; i >= 0; i--) {
+        const p = projectiles[i];
         const d = Math.hypot(
           p.mesh.position.x - playerGroup.position.x,
           p.mesh.position.z - playerGroup.position.z
         );
         if (d <= reach) {
-          spawnBurst(p.mesh.position.x, p.mesh.position.y, p.mesh.position.z, true);
-          p.active = false;
-          p.mesh.visible = false;
+          spawnParryBurst(p.mesh.position.x, p.mesh.position.y, p.mesh.position.z);
+          scene.remove(p.mesh);
+          projectiles.splice(i, 1);
           deflected++;
         }
       }
@@ -693,15 +1167,35 @@ export const ProphecyArena3D: React.FC<ProphecyArena3DProps> = ({
 
       // Floating suspended sky props sway softly like pendulums
       floatingProps.forEach((fp) => {
-        fp.mesh.position.y = fp.baseY + Math.sin(elapsed * fp.speed + fp.phase) * 0.42;
-        fp.mesh.rotation.y += dt * 0.28;
-        fp.mesh.rotation.z = Math.sin(elapsed * 0.72 + fp.phase) * 0.12;
+        fp.mesh.position.y = fp.baseY + Math.sin(elapsed * fp.speed + fp.phase) * 0.45;
+        fp.mesh.rotation.y += dt * 0.32;
+        fp.mesh.rotation.z = Math.sin(elapsed * 0.75 + fp.phase) * 0.14;
       });
 
-      // GPU-driven ambient desert motes (zero CPU vertex updates)
-      moteMat.uniforms.uTime.value = elapsed;
+      // Drift ambient desert motes & theme sparks + flicker candles
+      const posAttr = moteGeo.getAttribute('position') as THREE.BufferAttribute;
+      for (let i = 0; i < moteCount; i++) {
+        let py = posAttr.getY(i) + dt * 0.32;
+        if (py > 11.5) py = 0.5;
+        posAttr.setY(i, py);
+      }
+      posAttr.needsUpdate = true;
 
-      circleMesh.rotation.z += dt * 0.22;
+      const sparkAttr = themeSparkGeo.getAttribute('position') as THREE.BufferAttribute;
+      for (let i = 0; i < themeSparkCount; i++) {
+        let sy = sparkAttr.getY(i) + dt * 0.52;
+        if (sy > 9.5) sy = 0.6;
+        sparkAttr.setY(i, sy);
+        sparkAttr.setX(i, sparkAttr.getX(i) + Math.sin(elapsed * 1.6 + i) * dt * 0.25);
+      }
+      sparkAttr.needsUpdate = true;
+
+      flameMeshes.forEach((fm, idx) => {
+        fm.scale.y = 1.45 + Math.sin(elapsed * 9.5 + idx * 1.7) * 0.28;
+      });
+
+      circleMesh.rotation.z += dt * 0.25;
+      circleInnerRing.rotation.z -= dt * 0.42;
       bossAuraRing.rotation.z -= dt * (0.85 + (telegraphTimer > 0 ? 1.8 : 0));
 
       if (victoryAnimRef.current) {
@@ -719,7 +1213,7 @@ export const ProphecyArena3D: React.FC<ProphecyArena3DProps> = ({
 
       // Update Steles (emerald glow on completion)
       steleGroups.forEach((st, idx) => {
-        st.crystal.position.y = 5.0 + Math.sin(elapsed * 2.4 + idx) * 0.18;
+        st.crystal.position.y = 5.15 + Math.sin(elapsed * 2.4 + idx) * 0.18;
         st.crystal.rotation.y += dt * 1.45;
         st.halo.position.y = st.crystal.position.y;
         st.halo.rotation.x = Math.PI / 2 + Math.sin(elapsed * 1.8 + idx) * 0.25;
@@ -734,31 +1228,31 @@ export const ProphecyArena3D: React.FC<ProphecyArena3DProps> = ({
         }
       });
 
-      // Update pooled dust puffs & impact bursts (zero GC)
-      for (let i = 0; i < dustPool.length; i++) {
-        const d = dustPool[i];
-        if (!d.active) continue;
+      // Update dust puffs & obstacle impact bursts
+      for (let i = dustPuffs.length - 1; i >= 0; i--) {
+        const d = dustPuffs[i];
         d.life -= dt;
         const p = 1 - Math.max(0, d.life / 0.38);
         d.mesh.position.y += dt * 0.9;
         d.mesh.scale.setScalar(1 + p * 1.2);
         d.mat.opacity = Math.max(0, (1 - p) * 0.42);
         if (d.life <= 0) {
-          d.active = false;
-          d.mesh.visible = false;
+          scene.remove(d.mesh);
+          d.mat.dispose();
+          dustPuffs.splice(i, 1);
         }
       }
 
-      for (let i = 0; i < impactPool.length; i++) {
-        const b = impactPool[i];
-        if (!b.active) continue;
+      for (let i = impactBursts.length - 1; i >= 0; i--) {
+        const b = impactBursts[i];
         b.life -= dt;
         const progress = 1 - Math.max(0, b.life / 0.32);
-        b.mesh.scale.setScalar(b.baseScale * (1 + progress * 1.6));
+        b.mesh.scale.setScalar(1 + progress * 1.6);
         b.mat.opacity = Math.max(0, (1 - progress) * 0.85);
         if (b.life <= 0) {
-          b.active = false;
-          b.mesh.visible = false;
+          scene.remove(b.mesh);
+          b.mat.dispose();
+          impactBursts.splice(i, 1);
         }
       }
 
@@ -791,6 +1285,7 @@ export const ProphecyArena3D: React.FC<ProphecyArena3DProps> = ({
           playerGroup.position.x += _moveVec.x * speed * dt;
           playerGroup.position.z += _moveVec.z * speed * dt;
 
+          // Keep arena radius wide enough (24.0) so players can walk and hide behind the bookshelves (~16.7 ± 2.5)
           const arenaMaxRadius = 24.0;
           const rad = Math.hypot(playerGroup.position.x, playerGroup.position.z);
           if (rad > arenaMaxRadius) {
@@ -819,23 +1314,24 @@ export const ProphecyArena3D: React.FC<ProphecyArena3DProps> = ({
             }
           }
 
-          // Pooled footstep sand puffs
+          // Footstep sand puffs
           stepDustCooldown -= dt;
           if (stepDustCooldown <= 0) {
             stepDustCooldown = 0.14;
-            const dSlot = dustPool.find((d) => !d.active);
-            if (dSlot) {
-              dSlot.active = true;
-              dSlot.life = 0.38;
-              dSlot.mesh.position.set(
-                playerGroup.position.x - _moveVec.x * 0.35,
-                0.18,
-                playerGroup.position.z - _moveVec.z * 0.35
-              );
-              dSlot.mesh.scale.setScalar(1);
-              dSlot.mat.opacity = 0.42;
-              dSlot.mesh.visible = true;
-            }
+            const dMat = new THREE.MeshBasicMaterial({
+              color: '#dfc092',
+              transparent: true,
+              opacity: 0.42,
+              depthWrite: false,
+            });
+            const dMesh = new THREE.Mesh(dustGeo, dMat);
+            dMesh.position.set(
+              playerGroup.position.x - _moveVec.x * 0.35,
+              0.18,
+              playerGroup.position.z - _moveVec.z * 0.35
+            );
+            scene.add(dMesh);
+            dustPuffs.push({ mesh: dMesh, mat: dMat, life: 0.38 });
           }
         }
 
@@ -857,7 +1353,7 @@ export const ProphecyArena3D: React.FC<ProphecyArena3DProps> = ({
             if (distToWarn <= 3.4) {
               telegraphParried = true;
               warnRingMat.opacity = 0;
-              spawnBurst(telegraphTarget.x, 0.9, telegraphTarget.z, true);
+              spawnParryBurst(telegraphTarget.x, 0.9, telegraphTarget.z);
               shockwaveParriedOnCast = true;
             }
           }
@@ -905,34 +1401,32 @@ export const ProphecyArena3D: React.FC<ProphecyArena3DProps> = ({
           (slashWave.material as THREE.MeshStandardMaterial).opacity = 0;
         }
 
-        // Boss Hit Flash (preserving original emissive colors on Ice & Seafoam materials!)
+        // Boss Hit Flash
         for (let m = 0; m < bossBuild.hitMaterials.length; m++) {
-          const entry = bossBuild.hitMaterials[m];
+          const hMat = bossBuild.hitMaterials[m];
           if (bossHitFlashRef.current > 0) {
-            entry.mat.emissive.set('#d4a853');
-            entry.mat.emissiveIntensity = bossHitFlashRef.current * 2.2;
+            hMat.emissive.set('#d4a853');
+            hMat.emissiveIntensity = bossHitFlashRef.current * 2.2;
           } else {
-            entry.mat.emissive.copy(entry.baseEmissive);
-            entry.mat.emissiveIntensity = entry.baseIntensity;
+            hMat.emissive.set('#000000');
+            hMat.emissiveIntensity = 0;
           }
         }
         if (bossHitFlashRef.current > 0) {
           bossHitFlashRef.current = Math.max(0, bossHitFlashRef.current - dt);
         }
 
-        // Boss Attack Logic (pooled projectiles, zero GC)
+        // Boss Attack Logic (blocked by Steles, Bookshelves, or Player's Slash Parry)
         bossAttackTimer -= dt;
         if (bossAttackTimer <= 0) {
           bossAttackTimer = 3.2;
           _projDir.subVectors(playerGroup.position, BOSS_POS).setY(0).normalize();
           [-0.2, 0, 0.2].forEach((offsetAngle) => {
-            const pSlot = projectilePool.find((p) => !p.active);
-            if (!pSlot) return;
-            pSlot.active = true;
-            pSlot.life = 3.4;
-            pSlot.mesh.position.set(BOSS_POS.x, 1.45, BOSS_POS.z);
-            pSlot.vel.copy(_projDir).applyAxisAngle(_upAxis, offsetAngle).multiplyScalar(7.8);
-            pSlot.mesh.visible = true;
+            const d = _projDir.clone().applyAxisAngle(_upAxis, offsetAngle);
+            const orb = new THREE.Mesh(projGeo, projMat);
+            orb.position.set(BOSS_POS.x, 1.45, BOSS_POS.z);
+            scene.add(orb);
+            projectiles.push({ mesh: orb, vel: d.multiplyScalar(7.8), life: 3.4 });
           });
 
           telegraphTimer = 1.25;
@@ -969,10 +1463,10 @@ export const ProphecyArena3D: React.FC<ProphecyArena3DProps> = ({
                 )
               );
               if (blockingObs) {
-                spawnBurst(blockingObs.x, 1.5, blockingObs.z, false);
+                spawnObstacleImpact(blockingObs.x, 1.5, blockingObs.z);
                 setBannerNotice(`${blockingObs.label}替你擋下了大魔王的暗影衝擊！`);
               } else if (slashTimer > 0 && d < 3.4) {
-                spawnBurst(telegraphTarget.x, 0.9, telegraphTarget.z, true);
+                spawnParryBurst(telegraphTarget.x, 0.9, telegraphTarget.z);
                 soundEngine.playParryBlock();
                 cameraShakeRef.current = Math.max(cameraShakeRef.current, 0.16);
                 setBannerNotice('光刃格擋成功！抵擋了魔王的暗影衝擊波！');
@@ -984,10 +1478,9 @@ export const ProphecyArena3D: React.FC<ProphecyArena3DProps> = ({
           }
         }
 
-        // Pooled projectiles update & obstacle blocking
-        for (let i = 0; i < projectilePool.length; i++) {
-          const p = projectilePool[i];
-          if (!p.active) continue;
+        // Projectiles update & obstacle blocking
+        for (let i = projectiles.length - 1; i >= 0; i--) {
+          const p = projectiles[i];
           p.life -= dt;
           p.mesh.position.addScaledVector(p.vel, dt);
 
@@ -996,9 +1489,9 @@ export const ProphecyArena3D: React.FC<ProphecyArena3DProps> = ({
             const obs = ARENA_OBSTACLES[o];
             const obsDist = Math.hypot(p.mesh.position.x - obs.x, p.mesh.position.z - obs.z);
             if (obsDist <= obs.radius + 0.35) {
-              spawnBurst(p.mesh.position.x, p.mesh.position.y, p.mesh.position.z, false);
-              p.active = false;
-              p.mesh.visible = false;
+              spawnObstacleImpact(p.mesh.position.x, p.mesh.position.y, p.mesh.position.z);
+              scene.remove(p.mesh);
+              projectiles.splice(i, 1);
               blockedByObstacle = true;
               break;
             }
@@ -1011,14 +1504,14 @@ export const ProphecyArena3D: React.FC<ProphecyArena3DProps> = ({
           );
           if (hitDist < 1.05 && invulnTimer <= 0) {
             invulnTimer = 1.1;
-            applyPlayerDamage(20, `遭到 ${modRef.current.demonKingName} 攻擊命中！扣除 20 滴血。`);
-            p.active = false;
-            p.mesh.visible = false;
+            applyPlayerDamage(20, `遭到 ${mod.demonKingName} 攻擊命中！扣除 20 滴血。`);
+            scene.remove(p.mesh);
+            projectiles.splice(i, 1);
             continue;
           }
           if (p.life <= 0) {
-            p.active = false;
-            p.mesh.visible = false;
+            scene.remove(p.mesh);
+            projectiles.splice(i, 1);
           }
         }
 
@@ -1034,7 +1527,7 @@ export const ProphecyArena3D: React.FC<ProphecyArena3DProps> = ({
             foundNearby = {
               type: 'stele',
               index: i,
-              label: `[W] 開啟「${modRef.current.steles[i].steleTitle}」回答問題`,
+              label: `[W] 開啟「${mod.steles[i].steleTitle}」回答問題`,
             };
             foundKey = `stele-${i}`;
             break;
@@ -1138,23 +1631,18 @@ export const ProphecyArena3D: React.FC<ProphecyArena3DProps> = ({
       renderer.domElement.removeEventListener('webglcontextlost', onContextLost);
       renderer.domElement.removeEventListener('webglcontextrestored', onContextRestored);
 
-      const disposedGeos = new Set<THREE.BufferGeometry>();
-      const disposedMats = new Set<THREE.Material>();
       scene.traverse((obj) => {
         if (obj instanceof THREE.Mesh || obj instanceof THREE.InstancedMesh || obj instanceof THREE.Points) {
-          if (!disposedGeos.has(obj.geometry)) {
-            disposedGeos.add(obj.geometry);
-            obj.geometry.dispose();
-          }
-          const mats = Array.isArray(obj.material) ? obj.material : [obj.material];
-          for (const m of mats) {
-            if (!disposedMats.has(m)) {
-              disposedMats.add(m);
-              m.dispose();
-            }
+          obj.geometry.dispose();
+          if (Array.isArray(obj.material)) {
+            obj.material.forEach((m) => m.dispose());
+          } else {
+            obj.material.dispose();
           }
         }
       });
+      groundTex.dispose();
+      circleTex.dispose();
       disposableTextures.forEach((t) => t.dispose());
       envTex.dispose();
       composer?.dispose();
@@ -1164,7 +1652,7 @@ export const ProphecyArena3D: React.FC<ProphecyArena3DProps> = ({
         container.removeChild(renderer.domElement);
       }
     };
-  }, [applyPlayerDamage, grantHintFromBossHit, meta.accentHex, sdg]);
+  }, [applyPlayerDamage, grantHintFromBossHit, meta.accentHex, mod.demonKingName, mod.steles, sdg]);
 
   // Action & Quiz Keyboard Shortcuts (`Space` Attack/Parry, `W` Open Stele, `1-4` Answer, `E` Close & Go Next)
   useEffect(() => {

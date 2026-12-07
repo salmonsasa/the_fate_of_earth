@@ -44,6 +44,7 @@ interface MobileHubModalProps {
   newsError: string | null;
   generatingNewsId: string | null;
   prophecyGenError: string | null;
+  cachedProphecyUrls?: string[];
   onClearNewsError: () => void;
   onClearProphecyGenError: () => void;
   onToggleSdgSubscription: (sdg: SdgCode) => void;
@@ -53,6 +54,7 @@ interface MobileHubModalProps {
   onDisableWeeklyPush: () => void;
   onDispatchNewsNotification: (item?: WeeklyNewsItem) => void;
   onRefreshWeeklyNews: () => void;
+  onPrefetchNews?: (urls: string[]) => void;
   onGenerateProphecyFromNews: (item: WeeklyNewsItem) => void;
   onToggleSavedNews: (newsId: string) => void;
   onMarkNewsRead: (newsId: string) => void;
@@ -80,6 +82,7 @@ export const MobileHubModal: React.FC<MobileHubModalProps> = ({
   newsError,
   generatingNewsId,
   prophecyGenError,
+  cachedProphecyUrls = [],
   onClearNewsError,
   onClearProphecyGenError,
   onToggleSdgSubscription,
@@ -89,6 +92,7 @@ export const MobileHubModal: React.FC<MobileHubModalProps> = ({
   onDisableWeeklyPush,
   onDispatchNewsNotification,
   onRefreshWeeklyNews,
+  onPrefetchNews,
   onGenerateProphecyFromNews,
   onToggleSavedNews,
   onMarkNewsRead,
@@ -100,8 +104,6 @@ export const MobileHubModal: React.FC<MobileHubModalProps> = ({
     if (isOpen) setActiveTab(initialTab);
   }, [isOpen, initialTab]);
 
-  if (!isOpen) return null;
-
   const recommendedNews = getWeeklyRecommendedNews(
     storage.weeklyNewsItems,
     storage.subscribedSdgs,
@@ -109,6 +111,18 @@ export const MobileHubModal: React.FC<MobileHubModalProps> = ({
   );
   const displayNews =
     recommendedNews.length > 0 ? recommendedNews : WEEKLY_SDG_NEWS.slice(0, 4);
+
+  const topNewsUrlsKey = displayNews
+    .slice(0, 3)
+    .map((d) => d.url)
+    .join('|');
+
+  React.useEffect(() => {
+    if (!isOpen || activeTab !== 'news' || !onPrefetchNews || displayNews.length === 0) return;
+    onPrefetchNews(displayNews.slice(0, 3).map((d) => d.url));
+  }, [isOpen, activeTab, topNewsUrlsKey, onPrefetchNews]);
+
+  if (!isOpen) return null;
 
   const weekLabel = storage.weeklyNewsMeta?.weekLabel || getCurrentWeekLabel();
 
@@ -279,6 +293,7 @@ export const MobileHubModal: React.FC<MobileHubModalProps> = ({
                 const meta = SDG_METADATA[item.sdg];
                 const isSaved = storage.savedNewsIds.includes(item.id);
                 const isRead = storage.readNewsIds.includes(item.id);
+                const isCachedProphecy = cachedProphecyUrls.includes(item.url);
                 const isGeneratingThis = generatingNewsId === item.id;
                 const isAnyGenerating = generatingNewsId !== null;
 
@@ -374,7 +389,11 @@ export const MobileHubModal: React.FC<MobileHubModalProps> = ({
                           <>
                             <Sparkles className="h-3.5 w-3.5" />
                             <Swords className="h-3.5 w-3.5" />
-                            <span>AI 生成命運預言遊戲</span>
+                            <span>
+                              {isCachedProphecy
+                                ? '立即進入 AI 命運預言（已快取）'
+                                : 'AI 生成命運預言遊戲'}
+                            </span>
                           </>
                         )}
                       </button>

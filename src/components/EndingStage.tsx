@@ -22,6 +22,7 @@ import {
   TarotCard,
 } from '../data/tarotData';
 import { buildMobileWidgetUrl } from '../hooks/useMobileStorage';
+import { BossStickerGallery } from './BossStickerGallery';
 import { TarotCardView } from './TarotCardView';
 
 interface EndingStageProps {
@@ -204,6 +205,9 @@ export const EndingStage: React.FC<EndingStageProps> = ({
             </div>
           </div>
         </section>
+
+        {/* Victory Exclusive Reward: 20 Downloadable Boss Daily-Use Stickers */}
+        {victory && <BossStickerGallery defeatedSdg={sdg} />}
 
         {/* Mandatory QR Code Section (Shown regardless of Victory or Defeat) */}
         <section className="mt-6 grid w-full items-center gap-6 rounded-2xl border border-[#d4a853]/45 bg-[#152823] p-6 sm:grid-cols-[auto_1fr]">
